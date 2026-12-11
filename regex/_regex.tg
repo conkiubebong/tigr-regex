@@ -1,0 +1,493 @@
+# Regex and Match: the public matching API on top of the parser, compiler and engines.
+#
+# Text mode works on str: offsets count code points. Bytes mode works on list[int]
+# holding UTF-8: offsets count bytes (the same offsets as Go regexp and Rust regex::bytes).
+
+from ._parse import RegexError, parse_pattern
+from ._prog import Prog, compile_tree
+from ._pike import Pike
+from ._dfa import Dfa
+from ._util import decode, find_seq
+
+class Options:
+    size_limit: int
+    nest_limit: int
+    max_pattern_len: int
+    dfa_state_limit: int
+    use_dfa: bool
+    longest: bool
+
+    def __init__(self):
+        self.size_limit = 100000
+        self.nest_limit = 250
+        self.max_pattern_len = 100000
+        self.dfa_state_limit = 2000
+        self.use_dfa = True
+        self.longest = False
+
+def to_runes(s: str) -> list[int]:
+    out: list[int] = []
+    for ch in s:
+        out.append(ord(ch))
+    return out
+
+def runes_to_str(r: list[int], a: int, b: int) -> str:
+    parts: list[str] = []
+    i = a
+    while i < b:
+        parts.append(chr(r[i]))
+        i += 1
+    return "".join(parts)
+
+def str_to_utf8(s: str) -> list[int]:
+    out: list[int] = []
+    for ch in s:
+        c = ord(ch)
+        if c < 128:
+            out.append(c)
+        elif c < 2048:
+            out.append(192 | (c >> 6))
+            out.append(128 | (c & 63))
+        elif c < 65536:
+            out.append(224 | (c >> 12))
+            out.append(128 | ((c >> 6) & 63))
+            out.append(128 | (c & 63))
+        else:
+            out.append(240 | (c >> 18))
+            out.append(128 | ((c >> 12) & 63))
+            out.append(128 | ((c >> 6) & 63))
+            out.append(128 | (c & 63))
+    return out
+
+# Decode UTF-8 bytes to a str (invalid bytes become U+FFFD).
+def utf8_to_str(b: list[int], a: int, e: int) -> str:
+    parts: list[str] = []
+    n = len(b)
+    i = a
+    while i < e:
+        v = decode(b, i, n, True)
+        parts.append(chr(v & 16777215))
+        i += v >> 24
+    return "".join(parts)
+
+class Match:
+    matched: bool
+    caps: list[int]
+    inp: list[int]
+    utf8: bool
+    names: list[str]
+    src: str
+
+    def __init__(self, matched: bool, caps: list[int], inp: list[int], utf8: bool, names: list[str], src: str):
+        self.matched = matched
+        self.caps = caps
+        self.inp = inp
+        self.utf8 = utf8
+        self.names = names
+        self.src = src
+
+    def num_groups(self) -> int:
+        return len(self.caps) // 2 - 1
+
+    # Start offset of group i (0 = whole match); -1 when the group did not take part.
+    def start(self, i: int) -> int:
+        if 2 * i + 1 >= len(self.caps):
+            return -1
+        return self.caps[2 * i]
+
+    def end(self, i: int) -> int:
+        if 2 * i + 1 >= len(self.caps):
+            return -1
+        return self.caps[2 * i + 1]
+
+    def participated(self, i: int) -> bool:
+        return self.start(i) >= 0
+
+    # Text of group i; "" when the group did not take part.
+    def group(self, i: int) -> str:
+        a = self.start(i)
+        if a < 0:
+            return ""
+        b = self.caps[2 * i + 1]
+        if self.utf8:
+            return utf8_to_str(self.inp, a, b)
+        return self.src[a:b]
+
+    # The bytes of group i in bytes mode (code points in text mode).
+    def group_bytes(self, i: int) -> list[int]:
+        a = self.start(i)
+        if a < 0:
+            return []
+        return self.inp[a:self.caps[2 * i + 1]]
+
+    def group_index(self, name: str) -> int:
+        i: int = 1
+        while i < len(self.names):
+            if self.names[i] == name:
+                return i
+            i += 1
+        return -1
+
+    def named(self, name: str) -> str:
+        i: int = 1
+        while i < len(self.names):
+            if self.names[i] == name and self.start(i) >= 0:
+                return self.group(i)
+            i += 1
+        return ""
+
+    def text(self) -> str:
+        return self.group(0)
+
+class Regex:
+    pattern: str
+    prog: Prog
+    pike: Pike
+    dfa: Dfa
+    opts: Options
+    names: list[str]
+    ngroups: int
+    use_dfa: bool
+
+    def __init__(self, pattern: str, opts: Options):
+        if len(pattern) > opts.max_pattern_len:
+            raise RegexError("pattern is longer than the limit of " + str(opts.max_pattern_len) + " characters")
+        res = parse_pattern(pattern, opts.nest_limit)
+        self.pattern = pattern
+        self.opts = opts
+        self.prog = compile_tree(res, opts.size_limit, False, True)
+        self.names = res.names
+        self.ngroups = res.ncap
+        self.pike = Pike(self.prog)
+        self.dfa = Dfa(self.prog, opts.dfa_state_limit)
+        self.use_dfa = opts.use_dfa and not opts.longest and self.dfa.eligible
+        if self.use_dfa:
+            rev = compile_tree(res, opts.size_limit, True, False)
+            self.dfa.set_reverse(rev)
+
+    def num_groups(self) -> int:
+        return self.ngroups
+
+    def group_names(self) -> list[str]:
+        return self.names
+
+    def group_index(self, name: str) -> int:
+        i: int = 1
+        while i < len(self.names):
+            if self.names[i] == name:
+                return i
+            i += 1
+        return -1
+
+    # Core: search inp[0:n] from start. Returns the capture slots (nc of them) or [].
+    def exec(self, inp: list[int], n: int, utf8: bool, start: int, nc: int) -> list[int]:
+        p = self.prog
+        if p.prefix_complete and nc <= 2 and self.ngroups >= 0 and p.assert_mask == 0:
+            pre = p.prefix
+            if utf8:
+                pre = p.prefix_u8
+            i = find_seq(inp, n, pre, start)
+            if i < 0:
+                return []
+            res: list[int] = [i, i + len(pre)]
+            return res
+        if self.use_dfa:
+            e = self.dfa.forward(inp, n, utf8, start)
+            if e < 0:
+                return []
+            if nc == 0:
+                return [start, e]
+            s = self.dfa.backward(inp, n, utf8, start, e)
+            if nc <= 2:
+                return [s, e]
+            if self.pike.search(inp, n, utf8, s, e, nc, False, True):
+                return self.pike.matchcap[0:nc]
+            return []
+        if self.pike.search(inp, n, utf8, start, n, nc, self.opts.longest, False):
+            return self.pike.matchcap[0:nc]
+        return []
+
+    def width_at(self, inp: list[int], n: int, utf8: bool, pos: int) -> int:
+        if pos >= n:
+            return 0
+        v = decode(inp, pos, n, utf8)
+        return v >> 24
+
+    # Iterate non overlapping matches (Go FindAll rules). Returns flat list of capture slots,
+    # stride nc, at most limit matches (limit < 0: all).
+    def exec_all(self, inp: list[int], n: int, utf8: bool, nc: int, limit: int) -> list[int]:
+        out: list[int] = []
+        pos: int = 0
+        count: int = 0
+        prev_end: int = -1
+        while pos <= n and (limit < 0 or count < limit):
+            m = self.exec(inp, n, utf8, pos, nc)
+            if len(m) == 0:
+                break
+            accept = True
+            if m[1] == pos:
+                if m[0] == prev_end:
+                    accept = False
+                w = self.width_at(inp, n, utf8, pos)
+                if w > 0:
+                    pos += w
+                else:
+                    pos = n + 1
+            else:
+                pos = m[1]
+            prev_end = m[1]
+            if accept:
+                for x in m:
+                    out.append(x)
+                count += 1
+        return out
+
+    # ---- text mode ----
+
+    def is_match(self, s: str) -> bool:
+        inp = to_runes(s)
+        return len(self.exec(inp, len(inp), False, 0, 0)) > 0
+
+    def find(self, s: str) -> Match:
+        return self.find_at(s, 0)
+
+    def find_at(self, s: str, start: int) -> Match:
+        inp = to_runes(s)
+        m = self.exec(inp, len(inp), False, start, 2 * (self.ngroups + 1))
+        return Match(len(m) > 0, m, inp, False, self.names, s)
+
+    def find_index(self, s: str) -> list[int]:
+        inp = to_runes(s)
+        return self.exec(inp, len(inp), False, 0, 2)
+
+    def find_all(self, s: str, limit: int) -> list[Match]:
+        inp = to_runes(s)
+        nc = 2 * (self.ngroups + 1)
+        flat = self.exec_all(inp, len(inp), False, nc, limit)
+        out: list[Match] = []
+        i: int = 0
+        while i < len(flat):
+            out.append(Match(True, flat[i:i + nc], inp, False, self.names, s))
+            i += nc
+        return out
+
+    def find_all_index(self, s: str, limit: int) -> list[list[int]]:
+        inp = to_runes(s)
+        flat = self.exec_all(inp, len(inp), False, 2, limit)
+        out: list[list[int]] = []
+        i: int = 0
+        while i < len(flat):
+            out.append([flat[i], flat[i + 1]])
+            i += 2
+        return out
+
+    def replace_all(self, s: str, template: str) -> str:
+        return self.replace_n(s, template, True, -1)
+
+    def replace_all_literal(self, s: str, repl: str) -> str:
+        return self.replace_n(s, repl, False, -1)
+
+    # Replace at most count matches (count < 0: all). expand: handle $1 ${name} in repl.
+    def replace_n(self, s: str, repl: str, expand: bool, count: int) -> str:
+        inp = to_runes(s)
+        n = len(inp)
+        nc = 2 * (self.ngroups + 1)
+        if not expand:
+            nc = 2
+        flat = self.exec_all(inp, n, False, nc, count)
+        if len(flat) == 0:
+            return s
+        parts: list[str] = []
+        last: int = 0
+        i: int = 0
+        while i < len(flat):
+            a = flat[i]
+            parts.append(s[last:a])
+            if expand:
+                m = Match(True, flat[i:i + nc], inp, False, self.names, s)
+                parts.append(expand_template(repl, m))
+            else:
+                parts.append(repl)
+            last = flat[i + 1]
+            i += nc
+        parts.append(s[last:n])
+        return "".join(parts)
+
+    def split(self, s: str, limit: int) -> list[str]:
+        out: list[str] = []
+        if limit == 0:
+            return out
+        if len(self.pattern) > 0 and len(s) == 0:
+            return [""]
+        inp = to_runes(s)
+        n = len(inp)
+        flat = self.exec_all(inp, n, False, 2, limit)
+        beg: int = 0
+        end: int = 0
+        i: int = 0
+        while i < len(flat):
+            if limit > 0 and len(out) == limit - 1:
+                break
+            end = flat[i]
+            if flat[i + 1] != 0:
+                out.append(s[beg:end])
+            beg = flat[i + 1]
+            i += 2
+        if end != n:
+            out.append(s[beg:n])
+        return out
+
+    # ---- bytes mode: input and results are UTF-8 bytes in a list[int], offsets are bytes ----
+
+    def is_match_bytes(self, b: list[int]) -> bool:
+        return len(self.exec(b, len(b), True, 0, 0)) > 0
+
+    def find_bytes(self, b: list[int]) -> Match:
+        return self.find_bytes_at(b, 0)
+
+    def find_bytes_at(self, b: list[int], start: int) -> Match:
+        m = self.exec(b, len(b), True, start, 2 * (self.ngroups + 1))
+        return Match(len(m) > 0, m, b, True, self.names, "")
+
+    def find_index_bytes(self, b: list[int]) -> list[int]:
+        return self.exec(b, len(b), True, 0, 2)
+
+    def find_all_bytes(self, b: list[int], limit: int) -> list[Match]:
+        nc = 2 * (self.ngroups + 1)
+        flat = self.exec_all(b, len(b), True, nc, limit)
+        out: list[Match] = []
+        i: int = 0
+        while i < len(flat):
+            out.append(Match(True, flat[i:i + nc], b, True, self.names, ""))
+            i += nc
+        return out
+
+    # Flat list of capture slots of every match (stride 2 * (groups + 1)), offsets in bytes.
+    def find_all_submatch_index_bytes(self, b: list[int], limit: int) -> list[int]:
+        return self.exec_all(b, len(b), True, 2 * (self.ngroups + 1), limit)
+
+    def replace_all_bytes(self, b: list[int], template: str) -> list[int]:
+        nc = 2 * (self.ngroups + 1)
+        flat = self.exec_all(b, len(b), True, nc, -1)
+        out: list[int] = []
+        last: int = 0
+        i: int = 0
+        trep = str_to_utf8(template)
+        while i < len(flat):
+            a = flat[i]
+            for x in b[last:a]:
+                out.append(x)
+            m = Match(True, flat[i:i + nc], b, True, self.names, "")
+            for x in str_to_utf8(expand_template(template, m)):
+                out.append(x)
+            last = flat[i + 1]
+            i += nc
+        for x in b[last:len(b)]:
+            out.append(x)
+        return out
+
+    def split_bytes(self, b: list[int], limit: int) -> list[list[int]]:
+        out: list[list[int]] = []
+        if limit == 0:
+            return out
+        if len(self.pattern) > 0 and len(b) == 0:
+            out.append([])
+            return out
+        n = len(b)
+        flat = self.exec_all(b, n, True, 2, limit)
+        beg: int = 0
+        end: int = 0
+        i: int = 0
+        while i < len(flat):
+            if limit > 0 and len(out) == limit - 1:
+                break
+            end = flat[i]
+            if flat[i + 1] != 0:
+                out.append(b[beg:end])
+            beg = flat[i + 1]
+            i += 2
+        if end != n:
+            out.append(b[beg:n])
+        return out
+
+def _is_name_char(ch: str) -> bool:
+    return ch == "_" or ch.isalnum()
+
+# Expand $1, ${1}, $name, ${name} and $$ in template with the groups of m (Go semantics).
+def expand_template(template: str, m: Match) -> str:
+    parts: list[str] = []
+    n = len(template)
+    i: int = 0
+    while i < n:
+        ch = template[i]
+        if ch != "$":
+            j = i
+            while j < n and template[j] != "$":
+                j += 1
+            parts.append(template[i:j])
+            i = j
+            continue
+        # a "$"
+        if i + 1 < n and template[i + 1] == "$":
+            parts.append("$")
+            i += 2
+            continue
+        k = i + 1
+        brace = False
+        if k < n and template[k] == "{":
+            brace = True
+            k += 1
+        st = k
+        while k < n and _is_name_char(template[k]):
+            k += 1
+        if k == st or (brace and (k >= n or template[k] != "}")):
+            parts.append("$")
+            i += 1
+            continue
+        name = template[st:k]
+        if brace:
+            k += 1
+        i = k
+        digits = True
+        for c in name:
+            if c < "0" or c > "9":
+                digits = False
+        if digits:
+            if len(name) < 8:
+                parts.append(m.group(int(name)))
+        else:
+            parts.append(m.named(name))
+    return "".join(parts)
+
+def quote_meta(s: str) -> str:
+    parts: list[str] = []
+    for ch in s:
+        if ch in "\\.+*?()|[]{}^$":
+            parts.append("\\")
+        parts.append(ch)
+    return "".join(parts)
+
+def compile(pattern: str) -> Regex:
+    return Regex(pattern, Options())
+
+def compile_with(pattern: str, opts: Options) -> Regex:
+    return Regex(pattern, opts)
+
+# Decode the rune at pos of a UTF-8 byte list: rune | (width << 24); -1 at the end.
+# An invalid sequence gives U+FFFD with width 1, but the input is also invalid then:
+# use utf8_valid to tell.
+def decode_rune(b: list[int], pos: int) -> int:
+    v = decode(b, pos, len(b), True)
+    if v >= 0 and (v & 16777215) == 65533 and (v >> 24) == 1:
+        return -1
+    return v
+
+def utf8_valid(b: list[int]) -> bool:
+    i: int = 0
+    n = len(b)
+    while i < n:
+        v = decode_rune(b, i)
+        if v < 0:
+            return False
+        i += v >> 24
+    return True

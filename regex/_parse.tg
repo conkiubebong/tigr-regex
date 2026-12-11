@@ -1,0 +1,656 @@
+# Parser: pattern text to a syntax tree. RE2 / Go regexp syntax (Perl flavour).
+#
+# Supported: literals and escapes, . [] [^] with ranges, \d \s \w \D \S \W, [[:alpha:]],
+# \pL \p{Greek} \PL \p{^Greek}, anchors ^ $ \A \z \b \B, groups ( ) (?: ) (?P<n> ) (?<n> ),
+# flags (?imsU) and (?i: ), repetition * + ? {n} {n,} {n,m} with lazy variants, \Q..\E.
+# Not supported (like RE2): back references and look around. They are reported as errors.
+
+from ._cc import hex_digit, cc_normalize, cc_negate, cc_fold, cc_extend, cc_add_range
+from ._cc import unicode_table, unicode_table_known, perl_class, posix_class, posix_class_known, simple_fold, MAX_RUNE
+
+N_NOMATCH: int = 0
+N_EMPTY: int = 1
+N_LIT: int = 2
+N_CLASS: int = 3
+N_ANY: int = 4
+N_ANYNL: int = 5
+N_BOL: int = 6
+N_EOL: int = 7
+N_BOT: int = 8
+N_EOT: int = 9
+N_WORDB: int = 10
+N_NWORDB: int = 11
+N_CAP: int = 12
+N_STAR: int = 13
+N_PLUS: int = 14
+N_QUEST: int = 15
+N_REPEAT: int = 16
+N_CONCAT: int = 17
+N_ALT: int = 18
+
+MAX_REPEAT: int = 1000
+
+class RegexError(Exception):
+    msg: str
+    def __init__(self, msg: str):
+        super().__init__(msg)
+        self.msg = msg
+
+class Node:
+    op: int
+    r: int
+    mx: int
+    greedy: bool
+    cls: list[int]
+    subs: list[Node]
+    name: str
+
+    def __init__(self, op: int):
+        self.op = op
+        self.r = 0
+        self.mx = 0
+        self.greedy = True
+        self.cls = []
+        self.subs = []
+        self.name = ""
+
+# True when the nested repeat counts under n do not multiply to more than n copies (Go rule).
+def repeat_valid(n: Node, lim: int) -> bool:
+    budget = lim
+    if n.op == N_REPEAT:
+        m = n.mx
+        if m == 0:
+            return True
+        if m < 0:
+            m = n.r
+        if m > budget:
+            return False
+        if m > 0:
+            budget = budget // m
+    for s in n.subs:
+        if not repeat_valid(s, budget):
+            return False
+    return True
+
+def mk_lit(r: int) -> Node:
+    n = Node(N_LIT)
+    n.r = r
+    return n
+
+def mk_class(c: list[int]) -> Node:
+    n = Node(N_CLASS)
+    n.cls = c
+    return n
+
+def mk_unary(op: int, sub: Node, greedy: bool) -> Node:
+    n = Node(op)
+    n.subs.append(sub)
+    n.greedy = greedy
+    return n
+
+class ParseResult:
+    root: Node
+    ncap: int
+    names: list[str]
+
+    def __init__(self, root: Node, ncap: int, names: list[str]):
+        self.root = root
+        self.ncap = ncap
+        self.names = names
+
+class Parser:
+    rs: list[int]
+    pos: int
+    n: int
+    fold: bool
+    multi: bool
+    dotall: bool
+    ungreedy: bool
+    ncap: int
+    names: list[str]
+    depth: int
+    max_depth: int
+    extra: list[Node]
+
+    def __init__(self, pattern: str, max_depth: int):
+        self.rs = []
+        for ch in pattern:
+            self.rs.append(ord(ch))
+        self.n = len(self.rs)
+        self.pos = 0
+        self.fold = False
+        self.multi = False
+        self.dotall = False
+        self.ungreedy = False
+        self.ncap = 0
+        self.names = [""]
+        self.depth = 0
+        self.max_depth = max_depth
+        self.extra = []
+
+    def fail(self, msg: str):
+        raise RegexError("regex parse error at " + str(self.pos) + ": " + msg)
+
+    def peek(self) -> int:
+        if self.pos < self.n:
+            return self.rs[self.pos]
+        return -1
+
+    def peek_at(self, k: int) -> int:
+        if self.pos + k < self.n:
+            return self.rs[self.pos + k]
+        return -1
+
+    def lit(self, r: int) -> Node:
+        if self.fold:
+            o = simple_fold(r)
+            if o != r:
+                c: list[int] = [r, r]
+                x = o
+                while x != r:
+                    c.append(x)
+                    c.append(x)
+                    x = simple_fold(x)
+                return mk_class(cc_normalize(c))
+        return mk_lit(r)
+
+    def parse_alt(self) -> Node:
+        branches: list[Node] = []
+        branches.append(self.parse_concat())
+        while self.peek() == 124:
+            self.pos += 1
+            branches.append(self.parse_concat())
+        if len(branches) == 1:
+            return branches[0]
+        n = Node(N_ALT)
+        n.subs = branches
+        return n
+
+    def parse_concat(self) -> Node:
+        items: list[Node] = []
+        while self.pos < self.n:
+            c = self.rs[self.pos]
+            if c == 124 or c == 41:
+                break
+            nd = self.parse_repeat()
+            for x in self.extra:
+                items.append(x)
+            self.extra = []
+            if nd.op >= 0:
+                items.append(nd)
+        if len(items) == 0:
+            return Node(N_EMPTY)
+        if len(items) == 1:
+            return items[0]
+        n = Node(N_CONCAT)
+        n.subs = items
+        return n
+
+    # Returns the (min, max) of a valid {n}, {n,}, {n,m} at the current position as
+    # [min, max, length] (max -1 means unbounded), or [] when the text is not a repeat.
+    def scan_braces(self) -> list[int]:
+        i = self.pos
+        if i >= self.n or self.rs[i] != 123:
+            return []
+        i += 1
+        lo: int = 0
+        nd: int = 0
+        while i < self.n and self.rs[i] >= 48 and self.rs[i] <= 57:
+            lo = lo * 10 + self.rs[i] - 48
+            if lo > 100000:
+                lo = 100000
+            nd += 1
+            i += 1
+        if nd == 0:
+            return []
+        hi: int = lo
+        if i < self.n and self.rs[i] == 44:
+            i += 1
+            if i < self.n and self.rs[i] == 125:
+                hi = -1
+            else:
+                hi = 0
+                nd = 0
+                while i < self.n and self.rs[i] >= 48 and self.rs[i] <= 57:
+                    hi = hi * 10 + self.rs[i] - 48
+                    if hi > 100000:
+                        hi = 100000
+                    nd += 1
+                    i += 1
+                if nd == 0:
+                    return []
+        if i >= self.n or self.rs[i] != 125:
+            return []
+        i += 1
+        return [lo, hi, i - self.pos]
+
+    def parse_repeat(self) -> Node:
+        nd = self.parse_atom()
+        repeated: bool = False
+        if nd.op < 0:
+            c0 = self.peek()
+            if c0 == 42 or c0 == 43 or c0 == 63:
+                self.fail("missing argument to repetition operator")
+            return nd
+        while self.pos < self.n:
+            c = self.rs[self.pos]
+            op: int = -1
+            mn: int = 0
+            mx: int = 0
+            if c == 42:
+                op = N_STAR
+                self.pos += 1
+            elif c == 43:
+                op = N_PLUS
+                self.pos += 1
+            elif c == 63:
+                op = N_QUEST
+                self.pos += 1
+            elif c == 123:
+                b = self.scan_braces()
+                if len(b) == 0:
+                    break
+                op = N_REPEAT
+                mn = b[0]
+                mx = b[1]
+                if mn > MAX_REPEAT or mx > MAX_REPEAT or (mx >= 0 and mn > mx):
+                    self.fail("invalid repeat count")
+                self.pos += b[2]
+            else:
+                break
+            if repeated:
+                self.fail("invalid nested repetition operator")
+            greedy = True
+            if self.peek() == 63:
+                greedy = False
+                self.pos += 1
+            if self.ungreedy:
+                greedy = not greedy
+            r = mk_unary(op, nd, greedy)
+            r.r = mn
+            r.mx = mx
+            if op == N_REPEAT and (mn >= 2 or mx >= 2) and not repeat_valid(r, MAX_REPEAT):
+                self.fail("invalid repeat count")
+            nd = r
+            repeated = True
+        return nd
+
+    def parse_atom(self) -> Node:
+        c = self.rs[self.pos]
+        if c == 40:
+            return self.parse_group()
+        if c == 91:
+            return self.parse_class()
+        if c == 46:
+            self.pos += 1
+            if self.dotall:
+                return Node(N_ANY)
+            return Node(N_ANYNL)
+        if c == 94:
+            self.pos += 1
+            if self.multi:
+                return Node(N_BOL)
+            return Node(N_BOT)
+        if c == 36:
+            self.pos += 1
+            if self.multi:
+                return Node(N_EOL)
+            return Node(N_EOT)
+        if c == 42 or c == 43 or c == 63:
+            self.fail("missing argument to repetition operator")
+        if c == 123:
+            b = self.scan_braces()
+            if len(b) > 0:
+                self.fail("missing argument to repetition operator")
+            self.pos += 1
+            return self.lit(123)
+        if c == 92:
+            return self.parse_escape_atom()
+        self.pos += 1
+        return self.lit(c)
+
+    def parse_group(self) -> Node:
+        # at "("
+        self.pos += 1
+        self.depth += 1
+        if self.depth > self.max_depth:
+            self.fail("expression nests too deeply")
+        saved_fold = self.fold
+        saved_multi = self.multi
+        saved_dotall = self.dotall
+        saved_ungreedy = self.ungreedy
+        capture: bool = True
+        name: str = ""
+        if self.peek() == 63:
+            # (?...)
+            c1 = self.peek_at(1)
+            if c1 == 80 or c1 == 60:
+                # (?P<name> or (?<name>
+                k = 2
+                if c1 == 80:
+                    if self.peek_at(2) != 60:
+                        self.fail("invalid or unsupported Perl syntax")
+                    k = 3
+                if c1 == 60 and (self.peek_at(2) == 61 or self.peek_at(2) == 33):
+                    self.fail("invalid or unsupported Perl syntax: look around")
+                self.pos += k
+                nm: str = ""
+                while self.pos < self.n and self.rs[self.pos] != 62:
+                    ch = self.rs[self.pos]
+                    ok = (ch >= 48 and ch <= 57) or (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or ch == 95
+                    if not ok:
+                        self.fail("invalid named capture")
+                    nm += chr(ch)
+                    self.pos += 1
+                if self.pos >= self.n or nm == "":
+                    self.fail("invalid named capture")
+                self.pos += 1
+                name = nm
+            else:
+                # flags
+                self.pos += 1
+                neg: bool = False
+                seen_neg_flag: bool = False
+                any_flag: bool = False
+                f_fold = self.fold
+                f_multi = self.multi
+                f_dotall = self.dotall
+                f_ungreedy = self.ungreedy
+                done: bool = False
+                while not done:
+                    if self.pos >= self.n:
+                        self.fail("missing closing )")
+                    ch = self.rs[self.pos]
+                    self.pos += 1
+                    if ch == 105:
+                        f_fold = not neg
+                        any_flag = True
+                    elif ch == 109:
+                        f_multi = not neg
+                        any_flag = True
+                    elif ch == 115:
+                        f_dotall = not neg
+                        any_flag = True
+                    elif ch == 85:
+                        f_ungreedy = not neg
+                        any_flag = True
+                    elif ch == 45:
+                        if neg:
+                            self.fail("invalid or unsupported Perl syntax")
+                        neg = True
+                        any_flag = False
+                    elif ch == 58 or ch == 41:
+                        if neg and not any_flag:
+                            self.fail("invalid or unsupported Perl syntax")
+                        if ch == 41:
+                            # (?flags) applies to the rest of the enclosing group
+                            self.depth -= 1
+                            self.fold = f_fold
+                            self.multi = f_multi
+                            self.dotall = f_dotall
+                            self.ungreedy = f_ungreedy
+                            return Node(N_EMPTY)
+                        self.fold = f_fold
+                        self.multi = f_multi
+                        self.dotall = f_dotall
+                        self.ungreedy = f_ungreedy
+                        capture = False
+                        done = True
+                    else:
+                        self.fail("invalid or unsupported Perl syntax")
+        idx: int = 0
+        if capture:
+            self.ncap += 1
+            idx = self.ncap
+            self.names.append(name)
+        body = self.parse_alt()
+        if self.peek() != 41:
+            self.fail("missing closing )")
+        self.pos += 1
+        self.depth -= 1
+        self.fold = saved_fold
+        self.multi = saved_multi
+        self.dotall = saved_dotall
+        self.ungreedy = saved_ungreedy
+        if not capture:
+            return body
+        n = Node(N_CAP)
+        n.r = idx
+        n.name = name
+        n.subs.append(body)
+        return n
+
+    def parse_escape_atom(self) -> Node:
+        # at "\"
+        c1 = self.peek_at(1)
+        if c1 < 0:
+            self.fail("trailing backslash at end of expression")
+        if c1 == 65:
+            self.pos += 2
+            return Node(N_BOT)
+        if c1 == 122:
+            self.pos += 2
+            return Node(N_EOT)
+        if c1 == 98:
+            self.pos += 2
+            return Node(N_WORDB)
+        if c1 == 66:
+            self.pos += 2
+            return Node(N_NWORDB)
+        if c1 == 81:
+            # \Q ... \E : literal text; a repetition after it applies to the last character only
+            self.pos += 2
+            items: list[Node] = []
+            while self.pos < self.n:
+                if self.rs[self.pos] == 92 and self.peek_at(1) == 69:
+                    self.pos += 2
+                    break
+                if self.rs[self.pos] == 92 and self.peek_at(1) == 92:
+                    self.pos += 1
+                items.append(self.lit(self.rs[self.pos]))
+                self.pos += 1
+            if len(items) == 0:
+                return Node(N_NOMATCH - 1)
+            k = 0
+            while k < len(items) - 1:
+                self.extra.append(items[k])
+                k += 1
+            return items[len(items) - 1]
+        if c1 == 100 or c1 == 115 or c1 == 119 or c1 == 68 or c1 == 83 or c1 == 87:
+            self.pos += 2
+            return mk_class(self.perl_set(c1))
+        if c1 == 112 or c1 == 80:
+            self.pos += 2
+            return mk_class(self.unicode_class(c1 == 80))
+        self.pos += 1
+        r = self.parse_escape_rune()
+        return self.lit(r)
+
+    def perl_set(self, c: int) -> list[int]:
+        base = c
+        if c < 97:
+            base = c + 32
+        s = perl_class(base)
+        if self.fold:
+            s = cc_fold(s)
+        if c < 97:
+            s = cc_negate(s)
+        return s
+
+    # at the char after \p or \P
+    def unicode_class(self, negated: bool) -> list[int]:
+        if self.pos >= self.n:
+            self.fail("invalid character class range")
+        name: str = ""
+        neg = negated
+        if self.rs[self.pos] == 123:
+            self.pos += 1
+            if self.peek() == 94:
+                neg = not neg
+                self.pos += 1
+            while self.pos < self.n and self.rs[self.pos] != 125:
+                name += chr(self.rs[self.pos])
+                self.pos += 1
+            if self.pos >= self.n:
+                self.fail("invalid character class range")
+            self.pos += 1
+        else:
+            name = chr(self.rs[self.pos])
+            self.pos += 1
+        if not unicode_table_known(name):
+            self.fail("invalid character class range: \\p{" + name + "}")
+        r = unicode_table(name)
+        if self.fold:
+            r = cc_fold(r)
+        if neg:
+            r = cc_negate(r)
+        return r
+
+    # after the backslash: escape that denotes one rune
+    def parse_escape_rune(self) -> int:
+        if self.pos >= self.n:
+            self.fail("trailing backslash at end of expression")
+        c = self.rs[self.pos]
+        self.pos += 1
+        if c >= 49 and c <= 55:
+            d = self.peek()
+            if d < 48 or d > 55:
+                self.fail("invalid escape sequence")
+        if c >= 48 and c <= 55:
+            r: int = c - 48
+            k = 1
+            while k < 3:
+                d = self.peek()
+                if d < 48 or d > 55:
+                    break
+                r = r * 8 + d - 48
+                self.pos += 1
+                k += 1
+            return r
+        if c == 120:
+            d = self.peek()
+            if d == 123:
+                self.pos += 1
+                v: int = 0
+                nd: int = 0
+                while self.pos < self.n and self.rs[self.pos] != 125:
+                    h = hex_digit(self.rs[self.pos])
+                    if h < 0:
+                        self.fail("invalid escape sequence")
+                    v = v * 16 + h
+                    if v > MAX_RUNE:
+                        self.fail("invalid escape sequence")
+                    nd += 1
+                    self.pos += 1
+                if self.pos >= self.n or nd == 0:
+                    self.fail("invalid escape sequence")
+                self.pos += 1
+                return v
+            h1 = hex_digit(self.peek())
+            h2 = hex_digit(self.peek_at(1))
+            if h1 < 0 or h2 < 0:
+                self.fail("invalid escape sequence")
+            self.pos += 2
+            return h1 * 16 + h2
+        if c == 97:
+            return 7
+        if c == 102:
+            return 12
+        if c == 110:
+            return 10
+        if c == 114:
+            return 13
+        if c == 116:
+            return 9
+        if c == 118:
+            return 11
+        if c < 128 and not ((c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122)):
+            return c
+        self.fail("invalid escape sequence")
+        return 0
+
+    def parse_class(self) -> Node:
+        # at "["
+        self.pos += 1
+        neg: bool = False
+        if self.peek() == 94:
+            neg = True
+            self.pos += 1
+        r: list[int] = []
+        first: bool = True
+        while True:
+            if self.pos >= self.n:
+                self.fail("missing closing ]")
+            c = self.rs[self.pos]
+            if c == 93 and not first:
+                self.pos += 1
+                break
+            first = False
+            if c == 91 and self.peek_at(1) == 58:
+                # [:name:]
+                j = self.pos + 2
+                nneg: bool = False
+                if j < self.n and self.rs[j] == 94:
+                    nneg = True
+                    j += 1
+                k = j
+                nm: str = ""
+                while k < self.n and self.rs[k] != 58 and self.rs[k] != 93:
+                    nm += chr(self.rs[k])
+                    k += 1
+                if k + 1 < self.n and self.rs[k] == 58 and self.rs[k + 1] == 93:
+                    if not posix_class_known(nm):
+                        self.fail("invalid character class range: [:" + nm + ":]")
+                    s = posix_class(nm)
+                    if self.fold:
+                        s = cc_fold(s)
+                    if nneg:
+                        s = cc_negate(s)
+                    cc_extend(r, s)
+                    self.pos = k + 2
+                    continue
+            if c == 92:
+                c1 = self.peek_at(1)
+                if c1 == 100 or c1 == 115 or c1 == 119 or c1 == 68 or c1 == 83 or c1 == 87:
+                    self.pos += 2
+                    cc_extend(r, self.perl_set(c1))
+                    continue
+                if c1 == 112 or c1 == 80:
+                    self.pos += 2
+                    cc_extend(r, self.unicode_class(c1 == 80))
+                    continue
+            lo = self.class_rune()
+            hi = lo
+            if self.peek() == 45 and self.peek_at(1) != 93 and self.peek_at(1) >= 0:
+                self.pos += 1
+                if self.peek() == 92 and self.is_class_escape(self.peek_at(1)):
+                    self.fail("invalid character class range")
+                hi = self.class_rune()
+                if hi < lo:
+                    self.fail("invalid character class range")
+            cc_add_range(r, lo, hi)
+        r = cc_normalize(r)
+        if self.fold:
+            r = cc_fold(r)
+        if neg:
+            r = cc_negate(r)
+        return mk_class(r)
+
+    def is_class_escape(self, c: int) -> bool:
+        return c == 100 or c == 115 or c == 119 or c == 68 or c == 83 or c == 87 or c == 112 or c == 80
+
+    def class_rune(self) -> int:
+        c = self.rs[self.pos]
+        self.pos += 1
+        if c == 92:
+            return self.parse_escape_rune()
+        return c
+
+def parse_pattern(pattern: str, max_depth: int) -> ParseResult:
+    p = Parser(pattern, max_depth)
+    root = p.parse_alt()
+    if p.pos < p.n:
+        if p.rs[p.pos] == 41:
+            p.fail("unexpected )")
+        p.fail("unexpected character")
+    return ParseResult(root, p.ncap, p.names)

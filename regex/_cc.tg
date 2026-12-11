@@ -1,0 +1,277 @@
+# Character class sets: sorted, merged lists of [lo, hi, lo, hi, ...] code point ranges.
+# Case folding uses the simple fold orbits of Unicode (same data as Go unicode.SimpleFold).
+
+from ._utables import utable_src, fold_src, utable_resolve
+
+MAX_RUNE: int = 1114111
+
+_FOLD_KEYS: list[int] = []
+_FOLD_NEXT: list[int] = []
+
+def _fold_init():
+    if len(_FOLD_KEYS) > 0:
+        return
+    src = fold_src()
+    n = len(src)
+    a: int = 0
+    b: int = 0
+    side: int = 0
+    i: int = 0
+    while i <= n:
+        ch = 32
+        if i < n:
+            ch = ord(src[i])
+        if ch == 58:
+            side = 1
+        elif ch == 32:
+            if side == 1:
+                _FOLD_KEYS.append(a)
+                _FOLD_NEXT.append(b)
+            a = 0
+            b = 0
+            side = 0
+        elif side == 0:
+            a = a * 16 + hex_digit(ch)
+        else:
+            b = b * 16 + hex_digit(ch)
+        i += 1
+
+def hex_digit(ch: int) -> int:
+    if ch >= 48 and ch <= 57:
+        return ch - 48
+    if ch >= 97 and ch <= 102:
+        return ch - 87
+    if ch >= 65 and ch <= 70:
+        return ch - 55
+    return -1
+
+# Index of rune r in the fold key list, or -1.
+def _fold_index(r: int) -> int:
+    lo: int = 0
+    hi: int = len(_FOLD_KEYS) - 1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        k = _FOLD_KEYS[mid]
+        if k == r:
+            return mid
+        if k < r:
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return -1
+
+# First index whose key is >= r.
+def _fold_lower_bound(r: int) -> int:
+    lo: int = 0
+    hi: int = len(_FOLD_KEYS)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if _FOLD_KEYS[mid] < r:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+
+# Next rune in the simple-fold orbit of r (r itself when it has no other case).
+def simple_fold(r: int) -> int:
+    _fold_init()
+    i = _fold_index(r)
+    if i < 0:
+        return r
+    return _FOLD_NEXT[i]
+
+# Sort and merge ranges (adjacent ranges are joined).
+def cc_normalize(r: list[int]) -> list[int]:
+    n = len(r) // 2
+    if n == 0:
+        return []
+    keys: list[int] = []
+    i: int = 0
+    while i < n:
+        keys.append(r[2 * i] * 2097152 + r[2 * i + 1])
+        i += 1
+    keys.sort()
+    out: list[int] = []
+    lo: int = keys[0] // 2097152
+    hi: int = keys[0] % 2097152
+    i = 1
+    while i < n:
+        a = keys[i] // 2097152
+        b = keys[i] % 2097152
+        if a <= hi + 1:
+            if b > hi:
+                hi = b
+        else:
+            out.append(lo)
+            out.append(hi)
+            lo = a
+            hi = b
+        i += 1
+    out.append(lo)
+    out.append(hi)
+    return out
+
+def cc_negate(r: list[int]) -> list[int]:
+    out: list[int] = []
+    nxt: int = 0
+    i: int = 0
+    n = len(r)
+    while i < n:
+        if r[i] > nxt:
+            out.append(nxt)
+            out.append(r[i] - 1)
+        nxt = r[i + 1] + 1
+        i += 2
+    if nxt <= MAX_RUNE:
+        out.append(nxt)
+        out.append(MAX_RUNE)
+    return out
+
+# Add the case variants of every rune in the (normalized) class.
+def cc_fold(r: list[int]) -> list[int]:
+    _fold_init()
+    out: list[int] = []
+    i: int = 0
+    n = len(r)
+    while i < n:
+        lo = r[i]
+        hi = r[i + 1]
+        out.append(lo)
+        out.append(hi)
+        j = _fold_lower_bound(lo)
+        while j < len(_FOLD_KEYS) and _FOLD_KEYS[j] <= hi:
+            k = _FOLD_KEYS[j]
+            x = _FOLD_NEXT[j]
+            while x != k:
+                out.append(x)
+                out.append(x)
+                x = simple_fold(x)
+            j += 1
+        i += 2
+    return cc_normalize(out)
+
+def cc_contains(r: list[int], c: int) -> bool:
+    lo: int = 0
+    hi: int = len(r) // 2 - 1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if c < r[2 * mid]:
+            hi = mid - 1
+        elif c > r[2 * mid + 1]:
+            lo = mid + 1
+        else:
+            return True
+    return False
+
+def cc_add_range(r: list[int], lo: int, hi: int):
+    r.append(lo)
+    r.append(hi)
+
+def cc_extend(r: list[int], more: list[int]):
+    for x in more:
+        r.append(x)
+
+# Ranges of a Unicode general category or script table; empty and ok False if unknown.
+def unicode_table(name: str) -> list[int]:
+    cn = canonical_name(name)
+    if cn == "Any":
+        return [0, MAX_RUNE]
+    if cn == "Ascii":
+        return [0, 127]
+    if cn == "Assigned":
+        return cc_negate(unicode_table("Cn"))
+    src = utable_src(utable_resolve(canonical_name(name)))
+    out: list[int] = []
+    n = len(src)
+    a: int = 0
+    b: int = 0
+    side: int = 0
+    i: int = 0
+    if src == "-":
+        return out
+    while i <= n:
+        ch = 32
+        if i < n:
+            ch = ord(src[i])
+        if ch == 45:
+            side = 1
+        elif ch == 32:
+            out.append(a)
+            if side == 1:
+                out.append(b)
+            else:
+                out.append(a)
+            a = 0
+            b = 0
+            side = 0
+        elif side == 0:
+            a = a * 16 + hex_digit(ch)
+        else:
+            b = b * 16 + hex_digit(ch)
+        i += 1
+    return out
+
+def canonical_name(name: str) -> str:
+    out: str = ""
+    first: bool = True
+    for ch in name:
+        o = ord(ch)
+        if o == 95 or o == 45 or o == 32:
+            continue
+        if first:
+            if o >= 97 and o <= 122:
+                o -= 32
+            first = False
+        elif o >= 65 and o <= 90:
+            o += 32
+        out += chr(o)
+    return out
+
+def unicode_table_known(name: str) -> bool:
+    cn = canonical_name(name)
+    if cn == "Any" or cn == "Assigned" or cn == "Ascii":
+        return True
+    return utable_src(utable_resolve(canonical_name(name))) != "-"
+
+def perl_class(ch: int) -> list[int]:
+    # ch is one of d s w (lower case)
+    if ch == 100:
+        return [48, 57]
+    if ch == 115:
+        return [9, 10, 12, 13, 32, 32]
+    return [48, 57, 65, 90, 95, 95, 97, 122]
+
+# POSIX class by name; the second result is False for an unknown name.
+def posix_class(name: str) -> list[int]:
+    if name == "alnum":
+        return [48, 57, 65, 90, 97, 122]
+    if name == "alpha":
+        return [65, 90, 97, 122]
+    if name == "ascii":
+        return [0, 127]
+    if name == "blank":
+        return [9, 9, 32, 32]
+    if name == "cntrl":
+        return [0, 31, 127, 127]
+    if name == "digit":
+        return [48, 57]
+    if name == "graph":
+        return [33, 126]
+    if name == "lower":
+        return [97, 122]
+    if name == "print":
+        return [32, 126]
+    if name == "punct":
+        return [33, 47, 58, 64, 91, 96, 123, 126]
+    if name == "space":
+        return [9, 13, 32, 32]
+    if name == "upper":
+        return [65, 90]
+    if name == "word":
+        return [48, 57, 65, 90, 95, 95, 97, 122]
+    if name == "xdigit":
+        return [48, 57, 65, 70, 97, 102]
+    return []
+
+def posix_class_known(name: str) -> bool:
+    return len(posix_class(name)) > 0

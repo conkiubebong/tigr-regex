@@ -1,0 +1,266 @@
+# Pike VM: simulates the NFA over all threads in lock step. Linear time in the input,
+# gives leftmost-first (or leftmost-longest) matches with capture positions.
+# Design after RE2 / Go regexp (machine), threads kept in flat arrays.
+
+from ._prog import Prog
+from ._prog import I_FAIL, I_ALT, I_CHAR, I_CLASS, I_ANY, I_ANYNL, I_CAP, I_ASSERT, I_NOP, I_MATCH
+from ._util import decode, rune_before, ctx_flags, find_seq
+
+def class_match(p: Prog, id: int, c: int) -> bool:
+    if c < 128:
+        return p.cls_ascii[id * 128 + c] != 0
+    off = p.cls_off[id]
+    lo: int = 0
+    hi: int = (p.cls_off[id + 1] - off) // 2 - 1
+    data = p.cls_data
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if c < data[off + 2 * mid]:
+            hi = mid - 1
+        elif c > data[off + 2 * mid + 1]:
+            lo = mid + 1
+        else:
+            return True
+    return False
+
+class Queue:
+    n: int
+    dpc: list[int]
+    sparse: list[int]
+    caps: list[int]
+
+    def __init__(self, ninst: int, stride: int):
+        self.n = 0
+        self.dpc = [0] * ninst
+        self.sparse = [0] * ninst
+        self.caps = [0] * (ninst * stride)
+
+class Pike:
+    p: Prog
+    ninst: int
+    stride: int
+    q0: Queue
+    q1: Queue
+    stack: list[int]
+    wcap: list[int]
+    matchcap: list[int]
+    matched: bool
+
+    def __init__(self, p: Prog):
+        self.p = p
+        self.ninst = len(p.op)
+        self.stride = 2 * (p.ngroups + 1)
+        self.q0 = Queue(self.ninst, self.stride)
+        self.q1 = Queue(self.ninst, self.stride)
+        self.stack = [0] * (4 * self.ninst + 16)
+        self.wcap = [0] * self.stride
+        self.matchcap = [0] * self.stride
+        self.matched = False
+
+    # Follow the empty transitions from pc0 and record the consuming threads in q.
+    def add(self, q: Queue, pc0: int, pos: int, flags: int, nc: int):
+        p = self.p
+        op = p.op
+        out = p.out
+        arg = p.arg
+        stk = self.stack
+        wcap = self.wcap
+        sparse = q.sparse
+        dpc = q.dpc
+        stride = self.stride
+        sp: int = 0
+        stk[0] = pc0 * 2
+        stk[1] = 0
+        sp = 2
+        while sp > 0:
+            sp -= 2
+            a = stk[sp]
+            if (a & 1) == 1:
+                wcap[a >> 1] = stk[sp + 1]
+                continue
+            pc = a >> 1
+            while pc != 0:
+                s = sparse[pc]
+                if s < q.n and dpc[s] == pc:
+                    break
+                j = q.n
+                q.n = j + 1
+                dpc[j] = pc
+                sparse[pc] = j
+                o = op[pc]
+                if o == I_ALT:
+                    stk[sp] = arg[pc] * 2
+                    stk[sp + 1] = 0
+                    sp += 2
+                    pc = out[pc]
+                elif o == I_NOP:
+                    pc = out[pc]
+                elif o == I_ASSERT:
+                    f = arg[pc]
+                    if (flags & f) == f:
+                        pc = out[pc]
+                    else:
+                        break
+                elif o == I_CAP:
+                    slot = arg[pc]
+                    if slot < nc:
+                        stk[sp] = slot * 2 + 1
+                        stk[sp + 1] = wcap[slot]
+                        sp += 2
+                        wcap[slot] = pos
+                    pc = out[pc]
+                elif o == I_FAIL:
+                    break
+                else:
+                    base = j * stride
+                    k: int = 0
+                    qc = q.caps
+                    while k < nc:
+                        qc[base + k] = wcap[k]
+                        k += 1
+                    break
+
+    # Run the step for the rune c at pos (c -1: nothing can be consumed).
+    def step(self, runq: Queue, nextq: Queue, pos: int, c: int, width: int, nflags: int, nc: int, longest: bool):
+        p = self.p
+        op = p.op
+        out = p.out
+        arg = p.arg
+        stride = self.stride
+        wcap = self.wcap
+        rc = runq.caps
+        j: int = 0
+        n = runq.n
+        while j < n:
+            pc = runq.dpc[j]
+            o = op[pc]
+            j += 1
+            if o == I_ALT or o == I_NOP or o == I_ASSERT or o == I_CAP or o == I_FAIL:
+                continue
+            base = (j - 1) * stride
+            if longest and self.matched and nc > 0 and self.matchcap[0] < rc[base]:
+                continue
+            if o == I_MATCH:
+                if nc > 0 and ((not longest) or (not self.matched) or self.matchcap[1] < pos):
+                    k: int = 0
+                    while k < nc:
+                        self.matchcap[k] = rc[base + k]
+                        k += 1
+                    self.matchcap[1] = pos
+                self.matched = True
+                if not longest:
+                    break
+                continue
+            ok: bool = False
+            if c >= 0:
+                if o == I_CHAR:
+                    ok = arg[pc] == c
+                elif o == I_CLASS:
+                    ok = class_match(p, arg[pc], c)
+                elif o == I_ANY:
+                    ok = True
+                else:
+                    ok = c != 10
+            if ok:
+                k = 0
+                while k < nc:
+                    wcap[k] = rc[base + k]
+                    k += 1
+                self.add(nextq, out[pc], pos + width, nflags, nc)
+
+    # Search inp[0:n] for a match that starts at or after start and ends at or before limit.
+    # nc capture slots are recorded in matchcap (nc 0: only report whether it matches).
+    # anchored: the match must start exactly at start.
+    def search(self, inp: list[int], n: int, utf8: bool, start: int, limit: int, nc: int, longest: bool, anchored: bool) -> bool:
+        p = self.p
+        self.matched = False
+        k: int = 0
+        while k < nc:
+            self.matchcap[k] = -1
+            k += 1
+        anch = anchored
+        if p.anchored_start:
+            if start > 0:
+                return False
+            anch = True
+        has_assert = p.assert_mask != 0
+        runq = self.q0
+        nextq = self.q1
+        runq.n = 0
+        nextq.n = 0
+        pos = start
+        rp: int = -1
+        if has_assert and pos > 0:
+            rp = rune_before(inp, pos, n, utf8)
+        v = decode(inp, pos, n, utf8)
+        r: int = -1
+        w: int = 0
+        if v >= 0:
+            r = v & 16777215
+            w = v >> 24
+        flags: int = 0
+        if has_assert:
+            flags = ctx_flags(rp, r)
+        pre = p.prefix
+        if utf8:
+            pre = p.prefix_u8
+        use_pre = len(pre) > 0 and not anch
+        while True:
+            if runq.n == 0:
+                if anch and pos != start:
+                    break
+                if self.matched:
+                    break
+                if use_pre and pos < n:
+                    q = find_seq(inp, n, pre, pos)
+                    if q < 0 or q > limit:
+                        break
+                    if q != pos:
+                        pos = q
+                        if has_assert:
+                            rp = rune_before(inp, pos, n, utf8)
+                        v = decode(inp, pos, n, utf8)
+                        r = v & 16777215
+                        w = v >> 24
+                        if has_assert:
+                            flags = ctx_flags(rp, r)
+            if (not self.matched) and (pos == start or not anch):
+                k = 0
+                while k < nc:
+                    self.wcap[k] = -1
+                    k += 1
+                if nc > 0:
+                    self.wcap[0] = pos
+                self.add(runq, p.start, pos, flags, nc)
+            v1: int = -1
+            r1: int = -1
+            if w > 0:
+                v1 = decode(inp, pos + w, n, utf8)
+                if v1 >= 0:
+                    r1 = v1 & 16777215
+            nflags: int = 0
+            if has_assert:
+                nflags = ctx_flags(r, r1)
+            c = r
+            if pos >= limit:
+                c = -1
+            self.step(runq, nextq, pos, c, w, nflags, nc, longest)
+            runq.n = 0
+            if w == 0 or pos >= limit:
+                break
+            if nc == 0 and self.matched:
+                break
+            pos += w
+            rp = r
+            r = r1
+            if v1 >= 0:
+                w = v1 >> 24
+            else:
+                w = 0
+            flags = nflags
+            tmp = runq
+            runq = nextq
+            nextq = tmp
+        runq.n = 0
+        nextq.n = 0
+        return self.matched

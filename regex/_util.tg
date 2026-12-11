@@ -1,0 +1,127 @@
+# Input decoding and small helpers shared by the matchers.
+#
+# An input is a list[int]: code points (text mode, utf8 False) or bytes (utf8 True).
+# decode() returns -1 at the end of the input, else rune | (width << 24).
+
+def decode(inp: list[int], pos: int, n: int, utf8: bool) -> int:
+    if pos >= n:
+        return -1
+    b0 = inp[pos]
+    if b0 < 128 or not utf8:
+        return b0 | 16777216
+    if b0 < 194:
+        return 65533 | 16777216
+    if b0 < 224:
+        if pos + 1 < n:
+            b1 = inp[pos + 1]
+            if (b1 & 192) == 128:
+                return (((b0 & 31) << 6) | (b1 & 63)) | 33554432
+        return 65533 | 16777216
+    if b0 < 240:
+        if pos + 2 < n:
+            b1 = inp[pos + 1]
+            b2 = inp[pos + 2]
+            if (b1 & 192) == 128 and (b2 & 192) == 128:
+                c = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)
+                if c >= 2048 and (c < 55296 or c > 57343):
+                    return c | 50331648
+        return 65533 | 16777216
+    if b0 < 245:
+        if pos + 3 < n:
+            b1 = inp[pos + 1]
+            b2 = inp[pos + 2]
+            b3 = inp[pos + 3]
+            if (b1 & 192) == 128 and (b2 & 192) == 128 and (b3 & 192) == 128:
+                c = ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63)
+                if c >= 65536 and c <= 1114111:
+                    return c | 67108864
+        return 65533 | 16777216
+    return 65533 | 16777216
+
+# The rune that ends just before pos (-1 at the start of the input).
+def rune_before(inp: list[int], pos: int, n: int, utf8: bool) -> int:
+    if pos <= 0:
+        return -1
+    if not utf8:
+        return inp[pos - 1]
+    b = inp[pos - 1]
+    if b < 128:
+        return b
+    j = pos - 1
+    lim = pos - 4
+    if lim < 0:
+        lim = 0
+    while j >= lim:
+        if (inp[j] & 192) != 128:
+            v = decode(inp, j, n, True)
+            if j + (v >> 24) == pos:
+                return v & 16777215
+            return 65533
+        j -= 1
+    return 65533
+
+def is_word_rune(c: int) -> bool:
+    if c < 48:
+        return False
+    if c <= 57:
+        return True
+    if c < 65:
+        return False
+    if c <= 90:
+        return True
+    if c == 95:
+        return True
+    return c >= 97 and c <= 122
+
+# Empty width flags at a position between rune r0 (before, -1 none) and r1 (after, -1 none).
+def ctx_flags(r0: int, r1: int) -> int:
+    f: int = 0
+    if r0 < 0:
+        f = 5
+    elif r0 == 10:
+        f = 1
+    if r1 < 0:
+        f = f | 10
+    elif r1 == 10:
+        f = f | 2
+    w0 = r0 >= 0 and is_word_rune(r0)
+    w1 = r1 >= 0 and is_word_rune(r1)
+    if w0 != w1:
+        f = f | 16
+    else:
+        f = f | 32
+    return f
+
+def utf8_encode_rune(c: int, out: list[int]):
+    if c < 128:
+        out.append(c)
+    elif c < 2048:
+        out.append(192 | (c >> 6))
+        out.append(128 | (c & 63))
+    elif c < 65536:
+        out.append(224 | (c >> 12))
+        out.append(128 | ((c >> 6) & 63))
+        out.append(128 | (c & 63))
+    else:
+        out.append(240 | (c >> 18))
+        out.append(128 | ((c >> 12) & 63))
+        out.append(128 | ((c >> 6) & 63))
+        out.append(128 | (c & 63))
+
+# Index of the first occurrence of pat in inp[start:n], or -1.
+def find_seq(inp: list[int], n: int, pat: list[int], start: int) -> int:
+    m = len(pat)
+    if m == 0:
+        return start
+    first = pat[0]
+    last = n - m
+    i = start
+    while i <= last:
+        if inp[i] == first:
+            j = 1
+            while j < m and inp[i + j] == pat[j]:
+                j += 1
+            if j == m:
+                return i
+        i += 1
+    return -1

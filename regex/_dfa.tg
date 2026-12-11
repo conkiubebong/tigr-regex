@@ -1,0 +1,13 @@
+# Lazy DFA (stub, replaced below).
+from ._prog import Prog
+
+class Dfa:
+    eligible: bool
+    def __init__(self, p: Prog, limit: int):
+        self.eligible = False
+    def set_reverse(self, rev: Prog):
+        pass
+    def forward(self, inp: list[int], n: int, utf8: bool, start: int) -> int:
+        return -1
+    def backward(self, inp: list[int], n: int, utf8: bool, lo: int, e: int) -> int:
+        return -1

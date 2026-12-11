@@ -1,0 +1,308 @@
+# Compiler: syntax tree to a program of instructions (Thompson NFA, priority ordered).
+#
+# Instructions live in three parallel lists (op, out, arg). Instruction 0 is a FAIL, so
+# "out == 0" never continues. The program is built back to front: compile(node, next)
+# returns the entry of the code for node that continues at next.
+
+from ._parse import Node, RegexError, ParseResult
+from ._parse import N_NOMATCH, N_EMPTY, N_LIT, N_CLASS, N_ANY, N_ANYNL, N_BOL, N_EOL, N_BOT, N_EOT
+from ._parse import N_WORDB, N_NWORDB, N_CAP, N_STAR, N_PLUS, N_QUEST, N_REPEAT, N_CONCAT, N_ALT
+from ._cc import MAX_RUNE
+from ._util import utf8_encode_rune
+
+I_FAIL: int = 0
+I_ALT: int = 1
+I_CHAR: int = 2
+I_CLASS: int = 3
+I_ANY: int = 4
+I_ANYNL: int = 5
+I_CAP: int = 6
+I_ASSERT: int = 7
+I_NOP: int = 8
+I_MATCH: int = 9
+
+A_BOL: int = 1
+A_EOL: int = 2
+A_BOT: int = 4
+A_EOT: int = 8
+A_WORDB: int = 16
+A_NWORDB: int = 32
+
+class Prog:
+    op: list[int]
+    out: list[int]
+    arg: list[int]
+    cls_off: list[int]
+    cls_data: list[int]
+    cls_ascii: list[int]
+    start: int
+    ngroups: int
+    assert_mask: int
+    anchored_start: bool
+    prefix: list[int]
+    prefix_complete: bool
+    prefix_u8: list[int]
+
+    def __init__(self):
+        self.op = []
+        self.out = []
+        self.arg = []
+        self.cls_off = [0]
+        self.cls_data = []
+        self.cls_ascii = []
+        self.start = 0
+        self.ngroups = 0
+        self.assert_mask = 0
+        self.anchored_start = False
+        self.prefix = []
+        self.prefix_complete = False
+        self.prefix_u8 = []
+
+    def size(self) -> int:
+        return len(self.op)
+
+class Compiler:
+    p: Prog
+    limit: int
+    rev: bool
+    caps: bool
+
+    def __init__(self, limit: int, rev: bool, caps: bool):
+        self.p = Prog()
+        self.limit = limit
+        self.rev = rev
+        self.caps = caps
+
+    def emit(self, op: int, out: int, arg: int) -> int:
+        if len(self.p.op) >= self.limit:
+            raise RegexError("compiled regex exceeds the size limit of " + str(self.limit) + " instructions")
+        self.p.op.append(op)
+        self.p.out.append(out)
+        self.p.arg.append(arg)
+        return len(self.p.op) - 1
+
+    def add_class(self, r: list[int]) -> int:
+        p = self.p
+        id = len(p.cls_off) - 1
+        for x in r:
+            p.cls_data.append(x)
+        p.cls_off.append(len(p.cls_data))
+        base = len(p.cls_ascii)
+        for c in range(128):
+            p.cls_ascii.append(0)
+        i: int = 0
+        n = len(r)
+        while i < n:
+            lo = r[i]
+            hi = r[i + 1]
+            if lo < 128:
+                if hi > 127:
+                    hi = 127
+                for c in range(lo, hi + 1):
+                    p.cls_ascii[base + c] = 1
+            i += 2
+        return id
+
+    def nullable(self, n: Node) -> bool:
+        op = n.op
+        if op == N_EMPTY or op == N_BOL or op == N_EOL or op == N_BOT or op == N_EOT or op == N_WORDB or op == N_NWORDB:
+            return True
+        if op == N_STAR or op == N_QUEST:
+            return True
+        if op == N_CAP or op == N_PLUS:
+            return self.nullable(n.subs[0])
+        if op == N_REPEAT:
+            if n.r == 0:
+                return True
+            return self.nullable(n.subs[0])
+        if op == N_CONCAT:
+            for s in n.subs:
+                if not self.nullable(s):
+                    return False
+            return True
+        if op == N_ALT:
+            for s in n.subs:
+                if self.nullable(s):
+                    return True
+            return False
+        return False
+
+    def assertion(self, flag: int, next: int) -> int:
+        f = flag
+        if self.rev:
+            if flag == A_BOL:
+                f = A_EOL
+            elif flag == A_EOL:
+                f = A_BOL
+            elif flag == A_BOT:
+                f = A_EOT
+            elif flag == A_EOT:
+                f = A_BOT
+        self.p.assert_mask = self.p.assert_mask | f
+        return self.emit(I_ASSERT, next, f)
+
+    def loop(self, sub: Node, next: int, greedy: bool) -> int:
+        # returns the entry of sub followed by the loop test: L = alt(body, next)
+        l = self.emit(I_ALT, 0, 0)
+        body = self.comp(sub, l)
+        if greedy:
+            self.p.out[l] = body
+            self.p.arg[l] = next
+        else:
+            self.p.out[l] = next
+            self.p.arg[l] = body
+        return body
+
+    def comp_star(self, sub: Node, next: int, greedy: bool) -> int:
+        if self.nullable(sub):
+            # (x+)? keeps the priority order right for nullable x
+            inner = self.loop(sub, next, greedy)
+            if greedy:
+                return self.emit(I_ALT, inner, next)
+            return self.emit(I_ALT, next, inner)
+        l = self.emit(I_ALT, 0, 0)
+        body = self.comp(sub, l)
+        if greedy:
+            self.p.out[l] = body
+            self.p.arg[l] = next
+        else:
+            self.p.out[l] = next
+            self.p.arg[l] = body
+        return l
+
+    def comp(self, n: Node, next: int) -> int:
+        op = n.op
+        if op == N_LIT:
+            return self.emit(I_CHAR, next, n.r)
+        if op == N_EMPTY:
+            return next
+        if op == N_NOMATCH:
+            return 0
+        if op == N_CLASS:
+            c = n.cls
+            if len(c) == 0:
+                return 0
+            if len(c) == 2 and c[0] == c[1]:
+                return self.emit(I_CHAR, next, c[0])
+            if len(c) == 2 and c[0] == 0 and c[1] == MAX_RUNE:
+                return self.emit(I_ANY, next, 0)
+            id = self.add_class(c)
+            return self.emit(I_CLASS, next, id)
+        if op == N_ANY:
+            return self.emit(I_ANY, next, 0)
+        if op == N_ANYNL:
+            return self.emit(I_ANYNL, next, 0)
+        if op == N_BOL:
+            return self.assertion(A_BOL, next)
+        if op == N_EOL:
+            return self.assertion(A_EOL, next)
+        if op == N_BOT:
+            return self.assertion(A_BOT, next)
+        if op == N_EOT:
+            return self.assertion(A_EOT, next)
+        if op == N_WORDB:
+            return self.assertion(A_WORDB, next)
+        if op == N_NWORDB:
+            return self.assertion(A_NWORDB, next)
+        if op == N_CAP:
+            if not self.caps:
+                return self.comp(n.subs[0], next)
+            close = self.emit(I_CAP, next, 2 * n.r + 1)
+            body = self.comp(n.subs[0], close)
+            return self.emit(I_CAP, body, 2 * n.r)
+        if op == N_CONCAT:
+            cur = next
+            k = len(n.subs)
+            if self.rev:
+                i: int = 0
+                while i < k:
+                    cur = self.comp(n.subs[i], cur)
+                    i += 1
+            else:
+                i = k - 1
+                while i >= 0:
+                    cur = self.comp(n.subs[i], cur)
+                    i -= 1
+            return cur
+        if op == N_ALT:
+            k = len(n.subs)
+            cur = self.comp(n.subs[k - 1], next)
+            i = k - 2
+            while i >= 0:
+                b = self.comp(n.subs[i], next)
+                cur = self.emit(I_ALT, b, cur)
+                i -= 1
+            return cur
+        if op == N_STAR:
+            return self.comp_star(n.subs[0], next, n.greedy)
+        if op == N_PLUS:
+            return self.loop(n.subs[0], next, n.greedy)
+        if op == N_QUEST:
+            body = self.comp(n.subs[0], next)
+            if n.greedy:
+                return self.emit(I_ALT, body, next)
+            return self.emit(I_ALT, next, body)
+        if op == N_REPEAT:
+            return self.comp_repeat(n, next)
+        raise RegexError("internal error: unknown syntax node")
+
+    def comp_repeat(self, n: Node, next: int) -> int:
+        sub = n.subs[0]
+        mn = n.r
+        mx = n.mx
+        g = n.greedy
+        if mx == -1:
+            if mn == 0:
+                return self.comp_star(sub, next, g)
+            t = self.loop(sub, next, g)
+            i: int = 1
+            while i < mn:
+                t = self.comp(sub, t)
+                i += 1
+            return t
+        if mx == 0:
+            return next
+        t = next
+        i = mn
+        while i < mx:
+            body = self.comp(sub, t)
+            if g:
+                t = self.emit(I_ALT, body, next)
+            else:
+                t = self.emit(I_ALT, next, body)
+            i += 1
+        i = 0
+        while i < mn:
+            t = self.comp(sub, t)
+            i += 1
+        return t
+
+def compile_tree(res: ParseResult, limit: int, rev: bool, caps: bool) -> Prog:
+    c = Compiler(limit, rev, caps)
+    c.emit(I_FAIL, 0, 0)
+    m = c.emit(I_MATCH, 0, 0)
+    c.p.start = c.comp(res.root, m)
+    c.p.ngroups = res.ncap
+    analyze(c.p)
+    return c.p
+
+def skip_nops(p: Prog, pc: int) -> int:
+    x = pc
+    while p.op[x] == I_NOP or p.op[x] == I_CAP:
+        x = p.out[x]
+    return x
+
+def analyze(p: Prog):
+    pc = skip_nops(p, p.start)
+    if p.op[pc] == I_ASSERT and (p.arg[pc] & A_BOT) != 0:
+        p.anchored_start = True
+    pre: list[int] = []
+    while p.op[pc] == I_CHAR and p.arg[pc] != 65533:
+        pre.append(p.arg[pc])
+        pc = skip_nops(p, p.out[pc])
+    p.prefix = pre
+    u8: list[int] = []
+    for r in pre:
+        utf8_encode_rune(r, u8)
+    p.prefix_u8 = u8
+    p.prefix_complete = p.op[pc] == I_MATCH and len(pre) > 0

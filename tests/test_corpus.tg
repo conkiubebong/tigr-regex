@@ -1,0 +1,170 @@
+# Differential test: every case of tests/corpus/*_cases.txt is run in bytes mode and in text
+# mode and compared with the golden result produced by the reference implementation
+# (tests/golden/*_results.txt: Go regexp, Rust regex).
+# Run from the repository root: daomai run --path . tests/test_corpus.tg
+
+import fs
+import regex
+from regex import RegexError
+
+class Stats:
+    passed: int
+    failed: int
+    text_passed: int
+    text_failed: int
+    shown: int
+    last_pat: str
+
+    def __init__(self):
+        self.passed = 0
+        self.failed = 0
+        self.text_passed = 0
+        self.text_failed = 0
+        self.shown = 0
+        self.last_pat = ""
+
+def hexv(c: str) -> int:
+    o = ord(c)
+    if o >= 48 and o <= 57:
+        return o - 48
+    return o - 87
+
+def unhex(s: str) -> list[int]:
+    out: list[int] = []
+    i = 0
+    n = len(s)
+    while i + 1 < n:
+        out.append(hexv(s[i]) * 16 + hexv(s[i + 1]))
+        i += 2
+    return out
+
+def valid_utf8(b: list[int]) -> bool:
+    n = len(b)
+    i = 0
+    while i < n:
+        v = regex.decode_rune(b, i)
+        if v == -1:
+            return False
+        i += v >> 24
+    return True
+
+def show(b: list[int]) -> str:
+    s = ""
+    for x in b:
+        if x >= 32 and x < 127 and x != 92:
+            s += chr(x)
+        else:
+            s += "\\x" + hex2(x)
+    return s
+
+def hex2(x: int) -> str:
+    d = "0123456789abcdef"
+    return d[x // 16] + d[x % 16]
+
+def fmt_matches(flat: list[int], nc: int) -> str:
+    parts: list[str] = []
+    i = 0
+    while i < len(flat):
+        xs: list[str] = []
+        for k in range(nc):
+            xs.append(str(flat[i + k]))
+        parts.append(",".join(xs))
+        i += nc
+    return ";".join(parts)
+
+def run_file(cases_path: str, golden_path: str, st: Stats, max_show: int):
+    cases = fs.read_text(cases_path).replace("\r", "").split("\n")
+    golden = fs.read_text(golden_path).replace("\r", "").split("\n")
+    cur_pat: str = ""
+    cur_re = regex.compile("")
+    cur_ok: bool = False
+    have: bool = False
+    i = 0
+    while i < len(cases):
+        line = cases[i]
+        if line == "":
+            i += 1
+            continue
+        want = golden[i]
+        i += 1
+        tab = line.find("\t")
+        pb = unhex(line[0:tab])
+        ib = unhex(line[tab + 1:len(line)])
+        pat = line[0:tab]
+        if (not have) or pat != cur_pat:
+            have = True
+            cur_pat = pat
+            cur_ok = False
+            if valid_utf8(pb):
+                try:
+                    cur_re = regex.compile(regex.utf8_to_str(pb, 0, len(pb)))
+                    cur_ok = True
+                except RegexError as e:
+                    cur_ok = False
+        got: str = "E"
+        if cur_ok:
+            nc = 2 * (cur_re.num_groups() + 1)
+            got = fmt_matches(cur_re.find_all_submatch_index_bytes(ib, -1), nc)
+        if got == want:
+            st.passed += 1
+        else:
+            st.failed += 1
+            if st.shown < max_show and pat != st.last_pat:
+                st.last_pat = pat
+                st.shown += 1
+                print("MISMATCH pattern=" + show(pb) + " input=" + show(ib))
+                print("   got  " + got)
+                print("   want " + want)
+        # text mode: only for inputs that are valid UTF-8 and compiled patterns
+        if cur_ok and want != "E" and valid_utf8(ib):
+            s = regex.utf8_to_str(ib, 0, len(ib))
+            # map byte offsets to code point offsets
+            cp: list[int] = [0] * (len(ib) + 1)
+            k = 0
+            c = 0
+            while k < len(ib):
+                v = regex.decode_rune(ib, k)
+                w = v >> 24
+                j = 0
+                while j < w:
+                    cp[k + j] = c
+                    j += 1
+                k += w
+                c += 1
+            cp[len(ib)] = c
+            nc2 = 2 * (cur_re.num_groups() + 1)
+            ms = cur_re.find_all(s, -1)
+            flat: list[int] = []
+            for m in ms:
+                for x in m.caps:
+                    flat.append(x)
+            parts: list[str] = []
+            if len(want) > 0:
+                for mt in want.split(";"):
+                    xs: list[str] = []
+                    for t in mt.split(","):
+                        v2 = int(t)
+                        if v2 < 0:
+                            xs.append("-1")
+                        else:
+                            xs.append(str(cp[v2]))
+                    parts.append(",".join(xs))
+            want_text = ";".join(parts)
+            got_text = fmt_matches(flat, nc2)
+            if got_text == want_text:
+                st.text_passed += 1
+            else:
+                st.text_failed += 1
+                if st.shown < max_show:
+                    st.shown += 1
+                    print("TEXT MISMATCH pattern=" + show(pb) + " input=" + show(ib))
+                    print("   got  " + got_text)
+                    print("   want " + want_text)
+
+def main():
+    st = Stats()
+    run_file("tests/corpus/go_cases.txt", "tests/golden/go_results.txt", st, 40)
+    print("bytes mode: passed " + str(st.passed) + " failed " + str(st.failed))
+    print("text mode:  passed " + str(st.text_passed) + " failed " + str(st.text_failed))
+
+main()
