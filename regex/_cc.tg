@@ -180,7 +180,9 @@ def unicode_table(name: str) -> list[int]:
         return [0, 127]
     if cn == "Assigned":
         return cc_negate(unicode_table("Cn"))
-    src = utable_src(utable_resolve(canonical_name(name)))
+    return parse_ranges(utable_src(utable_resolve(canonical_name(name))))
+
+def parse_ranges(src: str) -> list[int]:
     out: list[int] = []
     n = len(src)
     a: int = 0
@@ -211,6 +213,29 @@ def unicode_table(name: str) -> list[int]:
         i += 1
     return out
 
+_UW: list[int] = []
+
+# Unicode versions of \d \s \w (as in Rust regex): ch is d, s or w.
+def uperl_class(ch: int) -> list[int]:
+    if ch == 100:
+        return unicode_table("Nd")
+    if ch == 115:
+        return parse_ranges(utable_src("!White_Space"))
+    return uword_ranges()
+
+def uword_ranges() -> list[int]:
+    if len(_UW) == 0:
+        r: list[int] = []
+        for nm in ["L", "Nl", "M", "Nd", "Pc"]:
+            cc_extend(r, unicode_table(nm))
+        cc_extend(r, parse_ranges(utable_src("!Other_Alphabetic")))
+        cc_extend(r, parse_ranges(utable_src("!Join_Control")))
+        for x in cc_normalize(r):
+            _UW.append(x)
+    return _UW
+
+def is_uword(c: int) -> bool:
+    return cc_contains(uword_ranges(), c)
 def canonical_name(name: str) -> str:
     out: str = ""
     first: bool = True

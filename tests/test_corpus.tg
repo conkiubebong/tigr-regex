@@ -4,6 +4,7 @@
 # Run from the repository root: daomai run --path . tests/test_corpus.tg
 
 import fs
+import sys
 import regex
 from regex import RegexError
 
@@ -14,6 +15,8 @@ class Stats:
     text_failed: int
     shown: int
     last_pat: str
+    go_eq_rust: int
+    tigr_eq_rust: int
 
     def __init__(self):
         self.passed = 0
@@ -22,6 +25,8 @@ class Stats:
         self.text_failed = 0
         self.shown = 0
         self.last_pat = ""
+        self.go_eq_rust = 0
+        self.tigr_eq_rust = 0
 
 def hexv(c: str) -> int:
     o = ord(c)
@@ -72,9 +77,10 @@ def fmt_matches(flat: list[int], nc: int) -> str:
         i += nc
     return ";".join(parts)
 
-def run_file(cases_path: str, golden_path: str, st: Stats, max_show: int, opts: regex.Options):
+def run_file(cases_path: str, golden_path: str, rust_path: str, st: Stats, max_show: int, opts: regex.Options):
     cases = fs.read_text(cases_path).replace("\r", "").split("\n")
     golden = fs.read_text(golden_path).replace("\r", "").split("\n")
+    rust = fs.read_text(rust_path).replace("\r", "").split("\n")
     cur_pat: str = ""
     cur_re = regex.compile("")
     cur_ok: bool = False
@@ -105,6 +111,12 @@ def run_file(cases_path: str, golden_path: str, st: Stats, max_show: int, opts: 
         if cur_ok:
             nc = 2 * (cur_re.num_groups() + 1)
             got = fmt_matches(cur_re.find_all_submatch_index_bytes(ib, -1), nc)
+        if rust[i - 1] == want:
+            st.go_eq_rust += 1
+            if got == want:
+                st.tigr_eq_rust += 1
+        elif got == rust[i - 1]:
+            st.tigr_eq_rust += 1
         if got == want:
             st.passed += 1
         else:
@@ -164,20 +176,80 @@ def run_file(cases_path: str, golden_path: str, st: Stats, max_show: int, opts: 
 def report(name: str, st: Stats):
     print(name + ": bytes mode passed " + str(st.passed) + " failed " + str(st.failed) + "; text mode passed " + str(st.text_passed) + " failed " + str(st.text_failed))
 
+def run_config(name: str, opts: regex.Options) -> int:
+    st = Stats()
+    run_file("tests/corpus/go_cases.txt", "tests/golden/go_results.txt", "tests/golden/rust_go_cases.txt", st, 40, opts)
+    run_file("tests/corpus/rust_cases.txt", "tests/golden/go_rust_cases.txt", "tests/golden/rust_rust_cases.txt", st, 40, opts)
+    report(name, st)
+    total = st.passed + st.failed
+    print("Tigr equals Rust regex on " + str(st.tigr_eq_rust) + " of " + str(total) + " cases; Go equals Rust on " + str(st.go_eq_rust) + " (the others are documented differences between the two)")
+    return st.failed + st.text_failed
+
+# Unicode mode (Options.unicode, like Rust regex): compare with the Rust results only.
+def run_unicode(cases_path: str, rust_path: str, show_n: int) -> list[int]:
+    cases = fs.read_text(cases_path).replace("\r", "").split("\n")
+    rust = fs.read_text(rust_path).replace("\r", "").split("\n")
+    opts = regex.Options()
+    opts.unicode = True
+    same = 0
+    total = 0
+    shown = 0
+    cur_pat = ""
+    cur_re = regex.compile("")
+    cur_ok = False
+    have = False
+    last_bad = ""
+    i = 0
+    while i < len(cases):
+        line = cases[i]
+        if line == "":
+            i += 1
+            continue
+        want = rust[i]
+        i += 1
+        tab = line.find("\t")
+        pb = unhex(line[0:tab])
+        ib = unhex(line[tab + 1:len(line)])
+        pat = line[0:tab]
+        if (not have) or pat != cur_pat:
+            have = True
+            cur_pat = pat
+            cur_ok = False
+            if valid_utf8(pb):
+                try:
+                    cur_re = regex.compile_with(regex.utf8_to_str(pb, 0, len(pb)), opts)
+                    cur_ok = True
+                except RegexError as e:
+                    cur_ok = False
+        got = "E"
+        if cur_ok:
+            got = fmt_matches(cur_re.find_all_submatch_index_bytes(ib, -1), 2 * (cur_re.num_groups() + 1))
+        total += 1
+        if got == want:
+            same += 1
+        elif shown < show_n and pat != last_bad and got != "E" and want != "E":
+            shown += 1
+            last_bad = pat
+            print("  unicode mode differs from Rust: " + show(pb) + " on " + show(ib))
+            print("     got  " + got)
+            print("     rust " + want)
+    return [same, total]
+
 def main():
-    o1 = regex.Options()
-    st1 = Stats()
-    run_file("tests/corpus/go_cases.txt", "tests/golden/go_results.txt", st1, 40, o1)
-    report("default engines", st1)
+    bad = 0
+    bad += run_config("default engines", regex.Options())
     o2 = regex.Options()
     o2.dfa_min_len = 0
-    st2 = Stats()
-    run_file("tests/corpus/go_cases.txt", "tests/golden/go_results.txt", st2, 40, o2)
-    report("DFA forced   ", st2)
+    bad += run_config("DFA forced   ", o2)
     o3 = regex.Options()
     o3.use_dfa = False
-    st3 = Stats()
-    run_file("tests/corpus/go_cases.txt", "tests/golden/go_results.txt", st3, 40, o3)
-    report("Pike VM only ", st3)
+    bad += run_config("Pike VM only ", o3)
+    u1 = run_unicode("tests/corpus/go_cases.txt", "tests/golden/rust_go_cases.txt", 0)
+    u2 = run_unicode("tests/corpus/rust_cases.txt", "tests/golden/rust_rust_cases.txt", 0)
+    print("Unicode mode equals Rust regex on " + str(u1[0] + u2[0]) + " of " + str(u1[1] + u2[1]) + " cases")
+    if bad > 0:
+        print("FAILED")
+        sys.exit(1)
+    print("corpus ok")
 
 main()

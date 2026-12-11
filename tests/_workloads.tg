@@ -1,0 +1,58 @@
+# Benchmark workloads shared by bench.tg (timed inside the program, Windows) and bench_one.tg
+# (timed from outside, Linux: the Linux native back end cannot call the clock yet).
+import regex
+
+# Pseudo English text of about n bytes, deterministic (same generator in tools/bench_go and tools/golden_rust).
+def make_text(n: int) -> list[int]:
+    words = ["the", "quick", "brown", "fox", "jumps", "over", "lazy", "dog", "Sherlock", "Holmes", "walking", "talking", "regular", "expression", "engine", "Watson", "street", "London", "noise", "of", "and", "in", "a"]
+    out: list[int] = []
+    seed: int = 12345
+    while len(out) < n:
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        w = words[(seed // 65536) % len(words)]
+        for ch in w:
+            out.append(ord(ch))
+        if (seed // 4096) % 17 == 0:
+            out.append(46)
+            out.append(10)
+        else:
+            out.append(32)
+    return out
+
+
+def workload_count() -> int:
+    return 13
+
+def workload_name(i: int) -> str:
+    names = ["literal absent       ", "literal rare         ", "class run absent     ", "literal count        ", "alternation          ", "word + suffix        ", "captures             ", "word boundary        ", "case insensitive     ", "unicode class        ", "any run + literal    ", "pathological (x+x+)+y", "pathological (a*)*b  "]
+    return names[i]
+
+def workload_pattern(i: int) -> str:
+    pats = ["zzzqqq", "Watson street London noise of", "[0-9]{4}-[0-9]{2}", "Holmes", "Sherlock|Watson|London", "[a-z]+ing", "(\\w+) (\\w+)\\.", "\\bfox\\b", "(?i)sherlock holmes", "\\p{Lu}\\p{Ll}+", ".*Holmes", "(x+x+)+y", "(a*)*b"]
+    return pats[i]
+
+# True when the workload counts all matches, False when it only asks is_match.
+def workload_counts(i: int) -> bool:
+    return i == 3 or (i >= 4 and i <= 10)
+
+def workload_input(i: int, text: list[int]) -> list[int]:
+    if i == 11:
+        xs: list[int] = []
+        for k in range(200000):
+            xs.append(120)
+        return xs
+    if i == 12:
+        ys: list[int] = []
+        for k in range(20000):
+            ys.append(97)
+        return ys
+    return text
+
+# One run of workload i on data; returns the number of matches (is_match: 0 or 1).
+def run_workload(re: regex.Regex, i: int, data: list[int]) -> int:
+    if workload_counts(i):
+        flat = re.find_all_submatch_index_bytes(data, -1)
+        return len(flat) // (2 * (re.num_groups() + 1))
+    if re.is_match_bytes(data):
+        return 1
+    return 0

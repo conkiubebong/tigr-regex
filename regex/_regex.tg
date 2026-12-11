@@ -17,6 +17,7 @@ class Options:
     use_dfa: bool
     dfa_min_len: int
     longest: bool
+    unicode: bool
 
     def __init__(self):
         self.size_limit = 100000
@@ -26,6 +27,7 @@ class Options:
         self.use_dfa = True
         self.dfa_min_len = 64
         self.longest = False
+        self.unicode = False
 
 def to_runes(s: str) -> list[int]:
     out: list[int] = []
@@ -102,6 +104,12 @@ class Match:
             return -1
         return self.caps[2 * i + 1]
 
+    # [start, end] of group i, or [] when the group did not take part.
+    def span(self, i: int) -> list[int]:
+        if self.start(i) < 0:
+            return []
+        return [self.caps[2 * i], self.caps[2 * i + 1]]
+
     def participated(self, i: int) -> bool:
         return self.start(i) >= 0
 
@@ -156,7 +164,7 @@ class Regex:
     def __init__(self, pattern: str, opts: Options):
         if len(pattern) > opts.max_pattern_len:
             raise RegexError("pattern is longer than the limit of " + str(opts.max_pattern_len) + " characters")
-        res = parse_pattern(pattern, opts.nest_limit)
+        res = parse_pattern(pattern, opts.nest_limit, opts.unicode)
         self.pattern = pattern
         self.opts = opts
         self.prog = compile_tree(res, opts.size_limit, False, True)
@@ -166,7 +174,7 @@ class Regex:
         self.res = res
         self.dfa = Dfa(self.prog, opts.dfa_state_limit, False)
         self.dfa_built = False
-        self.use_dfa = opts.use_dfa and not opts.longest and (self.prog.assert_mask & 51) == 0
+        self.use_dfa = opts.use_dfa and not opts.longest and (self.prog.assert_mask & 243) == 0
 
     def num_groups(self) -> int:
         return self.ngroups
@@ -212,6 +220,8 @@ class Regex:
                     if self.pike.search(inp, n, utf8, s, e, nc, False, True):
                         return self.pike.matchcap[0:nc]
         if self.pike.search(inp, n, utf8, start, n, nc, self.opts.longest, False):
+            if nc == 0:
+                return [start, start]
             return self.pike.matchcap[0:nc]
         return []
 
@@ -499,3 +509,7 @@ def utf8_valid(b: list[int]) -> bool:
             return False
         i += v >> 24
     return True
+
+# True when pattern matches somewhere in s (compiles the pattern on every call).
+def match_string(pattern: str, s: str) -> bool:
+    return Regex(pattern, Options()).is_match(s)

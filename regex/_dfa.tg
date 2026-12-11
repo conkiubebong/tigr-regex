@@ -416,7 +416,7 @@ class Dfa:
         self.p = p
         self.limit = limit
         self.have_rev = False
-        bad = A_BOL | A_EOL | A_WORDB | A_NWORDB
+        bad = 243
         self.eligible = (p.assert_mask & bad) == 0
         self.anchored_start = p.anchored_start
         if build:

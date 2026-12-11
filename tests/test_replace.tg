@@ -1,0 +1,82 @@
+# Replace, expand, split and group names against Go regexp results (tests/golden/go_replace.txt).
+# Run from the repository root: daomai run --path . tests/test_replace.tg
+
+import fs
+import sys
+import regex
+from regex import RegexError
+
+def hexv(c: str) -> int:
+    o = ord(c)
+    if o >= 48 and o <= 57:
+        return o - 48
+    return o - 87
+
+def unhex_bytes(s: str) -> list[int]:
+    out: list[int] = []
+    i = 0
+    while i + 1 < len(s):
+        out.append(hexv(s[i]) * 16 + hexv(s[i + 1]))
+        i += 2
+    return out
+
+def unhex(s: str) -> str:
+    b = unhex_bytes(s)
+    return regex.utf8_to_str(b, 0, len(b))
+
+def join_pieces(parts: list[str]) -> str:
+    return str(len(parts)) + ":" + "\x01".join(parts)
+
+def main():
+    lines = fs.read_text("tests/golden/go_replace.txt").replace("\r", "").split("\n")
+    ok = 0
+    bad = 0
+    shown = 0
+    for line in lines:
+        if line == "":
+            continue
+        f = line.split("\t")
+        pat = unhex(f[0])
+        s = unhex(f[1])
+        tpl = unhex(f[2])
+        want_rep = unhex(f[3])
+        want_lit = unhex(f[4])
+        w5 = f[5].split(":")
+        want_split = w5[0] + ":" + unhex(w5[1])
+        w6 = f[6].split(":")
+        want_split2 = w6[0] + ":" + unhex(w6[1])
+        want_names = unhex(f[7])
+        re = regex.compile(pat)
+        got_rep = re.replace_all(s, tpl)
+        got_lit = re.replace_all_literal(s, tpl)
+        got_split = join_pieces(re.split(s, -1))
+        got_split2 = join_pieces(re.split(s, 2))
+        got_names = "\x01".join(re.group_names())
+        good = got_rep == want_rep and got_lit == want_lit and got_split == want_split and got_split2 == want_split2 and got_names == want_names
+        # bytes mode replace
+        b = regex.str_to_utf8(s)
+        got_rep_b = regex.utf8_to_str(re.replace_all_bytes(b, tpl), 0, len(re.replace_all_bytes(b, tpl)))
+        if got_rep_b != want_rep:
+            good = False
+        if good:
+            ok += 1
+        else:
+            bad += 1
+            if shown < 15:
+                shown += 1
+                print("MISMATCH " + pat + " on " + s + " template " + tpl)
+                if got_rep != want_rep:
+                    print("   replace got " + got_rep + " want " + want_rep)
+                if got_lit != want_lit:
+                    print("   literal got " + got_lit + " want " + want_lit)
+                if got_split != want_split:
+                    print("   split got " + got_split + " want " + want_split)
+                if got_split2 != want_split2:
+                    print("   split2 got " + got_split2 + " want " + want_split2)
+                if got_names != want_names:
+                    print("   names differ")
+    print("replace/split/names against Go: passed " + str(ok) + " failed " + str(bad))
+    if bad > 0:
+        sys.exit(1)
+
+main()

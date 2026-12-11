@@ -123,6 +123,9 @@ func main() {
 	for _, n := range names {
 		fmt.Fprintf(w, "    if name == %q:\n        return %q\n", n, enc(all[n]))
 	}
+	for _, pn := range []string{"White_Space", "Other_Alphabetic", "Join_Control"} {
+		fmt.Fprintf(w, "    if name == %q:\n        return %q\n", "!"+pn, enc(unicode.Properties[pn]))
+	}
 	fmt.Fprintf(w, "    return \"-\"\n\n")
 	// fold orbit: pairs r next
 	var sb []string

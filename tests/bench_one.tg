@@ -1,0 +1,19 @@
+# Runs one benchmark workload a number of times, for timing from outside (Linux).
+#   bench_one WORKLOAD_INDEX ITERATIONS      (prints the match count and the bytes processed)
+import sys
+import regex
+from _workloads import make_text, workload_count, workload_input, workload_pattern, run_workload
+
+def main():
+    n = len(sys.argv)
+    w = int(sys.argv[n - 2])
+    iters = int(sys.argv[n - 1])
+    text = make_text(2000000)
+    data = workload_input(w, text)
+    re = regex.compile(workload_pattern(w))
+    cnt = 0
+    for i in range(iters):
+        cnt = run_workload(re, w, data)
+    print("matches " + str(cnt) + " bytes " + str(len(data) * iters))
+
+main()

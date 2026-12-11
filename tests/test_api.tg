@@ -1,0 +1,212 @@
+# Unit tests: API, errors and limits, linear time, options.
+# Run from the repository root: daomai run --path . --path tests tests/test_api.tg
+
+import sys
+import regex
+from regex import RegexError
+from _kit import Check
+
+def fails(pat: str) -> bool:
+    try:
+        regex.compile(pat)
+        return False
+    except RegexError as e:
+        return True
+
+def test_errors(c: Check):
+    bad = ["(", ")", "a)", "[a", "[z-a]", "*", "a**", "+a", "a{2,1}", "a{1001}", "\\", "\\8", "(?P<n", "(?P<>a)", "(?i", "(?z)", "\\p{Nope}", "[[:nope:]]", "x{2}{3}", "(?<=a)b", "(?=a)", "\\1", "\\Z", "(?P=n)", "\\C", "(?i)(?-)", "[a-\\d]"]
+    for p in bad:
+        c.ok("error " + p, fails(p))
+    good = ["", "a|", "()", "(?:)", "a{,2}", "a{", "{", "a{1,2", "]", "}", "a{1000}", "[]a]", "[^]a]", "[a-]", "[-a]", "\\Q*+\\E", "(?i)(?-i)a", "(?s)(?m).", "\\pL", "\\p{Greek}", "\\PL", "\\p{^L}", "[\\p{L}\\d]", "\\x41", "\\x{1F600}", "\\101", "\\.", "(?P<a1>x)", "(?<a1>x)", "\\z\\A\\b\\B"]
+    for p in good:
+        c.ok("accepts " + p, not fails(p))
+
+def test_limits(c: Check):
+    long_pat = "a" * 100001
+    c.ok("pattern length", fails(long_pat))
+    o = regex.Options()
+    o.max_pattern_len = 10
+    ok1 = False
+    try:
+        regex.compile_with("abcdefghijk", o)
+    except RegexError as e:
+        ok1 = "limit" in e.msg
+    c.ok("custom pattern limit", ok1)
+    deep = "(" * 300 + "a" + ")" * 300
+    c.ok("nest limit 250", fails(deep))
+    c.ok("nest 200 ok", not fails("(" * 200 + "a" + ")" * 200))
+    c.ok("repeat product", fails("((a{10}){10}){11}"))
+    c.ok("repeat product ok", not fails("((a{10}){10}){10}"))
+    o2 = regex.Options()
+    o2.size_limit = 500
+    big = False
+    try:
+        regex.compile_with("a{1000}", o2)
+    except RegexError as e:
+        big = "size limit" in e.msg
+    c.ok("size limit", big)
+    c.ok("default size limit holds", fails("(a{1000}b{1000}c{1000}){1}d{1000}" + "e{1000}" * 120))
+    # a class heavy pattern stays within the limit
+    c.ok("unicode classes", not fails("\\pL+\\p{Greek}+\\p{Han}+"))
+
+def test_linear(c: Check):
+    n = 20000
+    s = "a" * n
+    r1 = regex.compile("(a*)*b")
+    c.ok("(a*)*b no match", not r1.is_match(s))
+    r2 = regex.compile("(a|aa)+$")
+    m = r2.find(s)
+    c.ok("(a|aa)+$ matches", m.matched and m.end(0) == n)
+    r3 = regex.compile("(x+x+)+y")
+    c.ok("(x+x+)+y", not r3.is_match("x" * n))
+    r4 = regex.compile("(.*)(.*)(.*)(.*)(.*)(.*)(.*)(.*)z")
+    c.ok("many .*", not r4.is_match("a" * 3000))
+    r5 = regex.compile("(?:a?){200}a{200}")
+    m5 = r5.find("a" * 200)
+    c.ok("a?{200}a{200}", m5.matched and m5.end(0) == 200)
+
+def test_linear_pike(c: Check):
+    # the Pike VM alone (no DFA) is also linear: 5000 steps of up to ~30 threads
+    o = regex.Options()
+    o.use_dfa = False
+    s = "a" * 5000
+    c.ok("pike (a*)*b", not regex.compile_with("(a*)*b", o).is_match(s))
+    m = regex.compile_with("(a|aa)+$", o).find(s)
+    c.ok("pike (a|aa)+$", m.matched and m.end(0) == 5000)
+    c.ok("pike (x+x+)+y", not regex.compile_with("(x+x+)+y", o).is_match("x" * 5000))
+    r = regex.compile_with("(a?){40}a{40}", o)
+    c.ok("pike a?{40}a{40}", r.find("a" * 40).matched)
+    big = regex.compile_with("[a-q][^u-z]{13}x", o)
+    c.ok("pike class run", not big.is_match("abcdefghijklmnopq" * 300))
+
+def test_match_api(c: Check):
+    re = regex.compile("(?P<year>\\d{4})-(?P<month>\\d{2})(-(?P<day>\\d{2}))?")
+    c.eq_int("groups", re.num_groups(), 4)
+    c.eq_int("group_index month", re.group_index("month"), 2)
+    c.eq_int("group_index none", re.group_index("zzz"), -1)
+    m = re.find("on 2024-05 and 2025-06-07")
+    c.ok("matched", m.matched)
+    c.eq_str("year", m.named("year"), "2024")
+    c.eq_str("month", m.group(2), "05")
+    c.ok("day absent", not m.participated(4))
+    c.eq_int("day start", m.start(4), -1)
+    c.eq_str("text", m.text(), "2024-05")
+    ms = re.find_all("on 2024-05 and 2025-06-07", -1)
+    c.eq_int("find_all count", len(ms), 2)
+    c.eq_str("second", ms[1].text(), "2025-06-07")
+    c.eq_str("second day", ms[1].named("day"), "07")
+    c.eq_int("find_all limit", len(re.find_all("2024-05 2025-06 2026-07", 2)), 2)
+    c.eq_int("find_all limit 0", len(re.find_all("2024-05", 0)), 0)
+    c.eq_int("find_at", re.find_at("2024-05 2025-06", 1).start(0), 8)
+    nm = regex.compile("x").find("abc")
+    c.ok("no match", not nm.matched)
+    c.eq_int("no match start", nm.start(0), -1)
+    c.eq_str("no match group", nm.group(0), "")
+
+def test_text_vs_bytes(c: Check):
+    re = regex.compile("(\\pL+)\\s(\\pL+)")
+    s = "héllo wörld ñandú"
+    m = re.find(s)
+    c.eq_int("text start", m.start(0), 0)
+    c.eq_int("text end", m.end(0), 11)
+    c.eq_str("text g2", m.group(2), "wörld")
+    mb = re.find_bytes(regex.str_to_utf8(s))
+    c.eq_int("bytes end", mb.end(0), 13)
+    c.eq_str("bytes g1", mb.group(1), "héllo")
+    c.eq_int("bytes g2 raw len", len(mb.group_bytes(2)), 6)
+    c.eq_str("replace", re.replace_all(s, "$2 $1"), "wörld héllo ñandú")
+    c.eq_str("literal fast path", regex.compile("wörld").replace_all(s, "[$0]"), "héllo [wörld] ñandú")
+    c.eq_int("literal fast path offset", regex.compile("wörld").find_index(s)[0], 6)
+    c.eq_int("literal fast path bytes", regex.compile("wörld").find_index_bytes(regex.str_to_utf8(s))[0], 7)
+
+def test_replace_split(c: Check):
+    c.eq_str("expand names", regex.compile("(?P<a>x)(?P<b>y)").replace_all("xy", "${b}${a}$$"), "yx$")
+    c.eq_str("expand unknown", regex.compile("(x)").replace_all("x", "[$2][$name]"), "[][]")
+    c.eq_str("expand greedy name", regex.compile("(x)").replace_all("x", "$1a"), "")
+    c.eq_str("expand braces", regex.compile("(x)").replace_all("x", "${1}a"), "xa")
+    c.eq_str("literal", regex.compile("x").replace_all_literal("axb", "$1"), "a$1b")
+    c.eq_str("empty matches", regex.compile("a*").replace_all("baaac", "-"), "-b-c-")
+    c.eq_str("replace_n", regex.compile("a").replace_n("aaaa", "b", False, 2), "bbaa")
+    c.eq_str("replace_n zero", regex.compile("a").replace_n("aaaa", "b", False, 0), "aaaa")
+    sp = regex.compile(",\\s*").split("a, b,c,   d", -1)
+    c.eq_str("split", "|".join(sp), "a|b|c|d")
+    c.eq_str("split limit", "|".join(regex.compile(",").split("a,b,c", 2)), "a|b,c")
+    c.eq_int("split 0", len(regex.compile(",").split("a,b", 0)), 0)
+    c.eq_str("split empty input", "|".join(regex.compile("x").split("", -1)), "")
+    c.eq_int("split empty input count", len(regex.compile("x").split("", -1)), 1)
+    c.eq_str("split chars", "|".join(regex.compile("").split("abc", -1)), "a|b|c")
+    c.eq_str("quote_meta", regex.quote_meta("a.b*c[d]$"), "a\\.b\\*c\\[d\\]\\$")
+    q = regex.compile(regex.quote_meta("1+1=(2)?"))
+    c.ok("quote_meta roundtrip", q.is_match("so 1+1=(2)? yes"))
+    bs = regex.compile(",").split_bytes([97, 44, 98], -1)
+    c.eq_int("split_bytes", len(bs), 2)
+
+def test_semantics(c: Check):
+    c.eq_str("leftmost first", regex.compile("a|ab").find("ab").text(), "a")
+    o = regex.Options()
+    o.longest = True
+    c.eq_str("leftmost longest", regex.compile_with("a|ab", o).find("ab").text(), "ab")
+    c.eq_str("lazy", regex.compile("a+?").find("aaa").text(), "a")
+    c.eq_str("ungreedy flag", regex.compile("(?U)a+").find("aaa").text(), "a")
+    c.eq_str("dot no newline", regex.compile("a.c").find("a\nc a-c").text(), "a-c")
+    c.eq_str("dot all", regex.compile("(?s)a.c").find("a\nc").text(), "a\nc")
+    c.eq_str("multiline", regex.compile("(?m)^b$").find("a\nb\nc").text(), "b")
+    c.ok("no multiline", not regex.compile("^b$").is_match("a\nb\nc"))
+    c.ok("end of text only", not regex.compile("a$").is_match("a\n"))
+    c.eq_str("fold", regex.compile("(?i)straSSe").find("STRASSE").text(), "STRASSE")
+    c.eq_str("fold unicode", regex.compile("(?i)ǆ").find("ǅ").text(), "ǅ")
+    c.eq_str("fold kelvin", regex.compile("(?i)k").find("\u212a").text(), "\u212a")
+    c.ok("word boundary", regex.compile("\\bfoo\\b").is_match("a foo b"))
+    c.ok("no word boundary", not regex.compile("\\bfoo\\b").is_match("afoo b"))
+    c.ok("ascii perl classes", not regex.compile("\\w").is_match("é"))
+    ou = regex.Options()
+    ou.unicode = True
+    c.ok("unicode perl classes", regex.compile_with("\\w", ou).is_match("é"))
+    c.ok("unicode \\d", regex.compile_with("^\\d+$", ou).is_match("٣٤"))
+    c.ok("unicode \\b", regex.compile_with("\\bé\\b", ou).is_match("a é b"))
+    c.ok("ascii \\b around e acute", regex.compile("\\bé\\b").is_match("é") == False)
+    c.ok("\\pL", regex.compile("^\\pL+$").is_match("héllo日本"))
+    c.ok("not \\pL", not regex.compile("^\\pL+$").is_match("héllo1"))
+    c.ok("greek", regex.compile("^\\p{Greek}+$").is_match("αβγ"))
+    c.ok("negated class", regex.compile("^[^a-c]+$").is_match("xyz日"))
+    c.eq_str("empty regex", str(regex.compile("").find("abc").end(0)), "0")
+    c.ok("empty input", regex.compile("^$").is_match(""))
+    c.ok("start offset anchors", not regex.compile("^b").find_at("ab", 1).matched)
+    nested = regex.compile("((a)|(b))+")
+    nm = nested.find("ab")
+    c.eq_int("last iteration capture a", nm.start(2), 0)
+    c.eq_int("last iteration capture b", nm.start(3), 1)
+    c.eq_str("any byte invalid utf8", str(len(regex.compile(".").find_all_bytes([255, 97], -1))), "2")
+
+def test_engines_agree(c: Check):
+    # large input crosses the DFA threshold; engines must agree with the Pike VM only
+    pats = ["a+b", "(a|b)*c", "[a-c]+x?", "abc|abd|xyz", "(?i)hello|world", "\\d+\\.\\d*", "x*", "(foo|foobar)baz", "^abc", "abc$", "\\Aab", "ab\\z", "a.*?z", "(a+)(b+)?"]
+    base = "abcabdxyzfoobarbaz 123.45 Hello World aaabbbcz abc"
+    text = ""
+    for i in range(6):
+        text = text + base
+    o1 = regex.Options()
+    o2 = regex.Options()
+    o2.use_dfa = False
+    o3 = regex.Options()
+    o3.dfa_min_len = 0
+    for p in pats:
+        a = regex.compile_with(p, o1).find_all_submatch_index_bytes(regex.str_to_utf8(text), -1)
+        b = regex.compile_with(p, o2).find_all_submatch_index_bytes(regex.str_to_utf8(text), -1)
+        d = regex.compile_with(p, o3).find_all_submatch_index_bytes(regex.str_to_utf8(text), -1)
+        c.ok("engines agree " + p, a == b and b == d)
+
+def main():
+    c = Check()
+    test_errors(c)
+    test_limits(c)
+    test_linear(c)
+    test_linear_pike(c)
+    test_match_api(c)
+    test_text_vs_bytes(c)
+    test_replace_split(c)
+    test_semantics(c)
+    test_engines_agree(c)
+    sys.exit(c.report())
+
+main()

@@ -1,0 +1,36 @@
+# Tiny test kit: count checks, print failures, report a summary.
+
+class Check:
+    passed: int
+    failed: int
+
+    def __init__(self):
+        self.passed = 0
+        self.failed = 0
+
+    def ok(self, name: str, cond: bool):
+        if cond:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name)
+
+    def eq_int(self, name: str, got: int, want: int):
+        if got == want:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name + ": got " + str(got) + " want " + str(want))
+
+    def eq_str(self, name: str, got: str, want: str):
+        if got == want:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name + ": got " + got + " want " + want)
+
+    def report(self) -> int:
+        print("passed " + str(self.passed) + " failed " + str(self.failed))
+        if self.failed > 0:
+            return 1
+        return 0

@@ -184,6 +184,7 @@ class Pike:
                 return False
             anch = True
         has_assert = p.assert_mask != 0
+        uni = (p.assert_mask & 192) != 0
         runq = self.q0
         nextq = self.q1
         runq.n = 0
@@ -200,7 +201,7 @@ class Pike:
             w = v >> 24
         flags: int = 0
         if has_assert:
-            flags = ctx_flags(rp, r)
+            flags = ctx_flags(rp, r, uni)
         pre = p.prefix
         if utf8:
             pre = p.prefix_u8
@@ -223,7 +224,7 @@ class Pike:
                         r = v & 16777215
                         w = v >> 24
                         if has_assert:
-                            flags = ctx_flags(rp, r)
+                            flags = ctx_flags(rp, r, uni)
             if (not self.matched) and (pos == start or not anch):
                 k = 0
                 while k < nc:
@@ -240,7 +241,7 @@ class Pike:
                     r1 = v1 & 16777215
             nflags: int = 0
             if has_assert:
-                nflags = ctx_flags(r, r1)
+                nflags = ctx_flags(r, r1, uni)
             c = r
             if pos >= limit:
                 c = -1

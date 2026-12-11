@@ -1,0 +1,9 @@
+# Millisecond clock (float time, Windows build).
+import time
+
+def now_ms() -> int:
+    return int(time.monotonic() * 1000.0)
+
+# Measure at least this long per benchmark.
+def min_ms() -> int:
+    return 1500

@@ -27,6 +27,8 @@ A_BOT: int = 4
 A_EOT: int = 8
 A_WORDB: int = 16
 A_NWORDB: int = 32
+A_UWORDB: int = 64
+A_UNWORDB: int = 128
 
 class Prog:
     op: list[int]
@@ -201,8 +203,12 @@ class Compiler:
         if op == N_EOT:
             return self.assertion(A_EOT, next)
         if op == N_WORDB:
+            if n.r == 1:
+                return self.assertion(A_UWORDB, next)
             return self.assertion(A_WORDB, next)
         if op == N_NWORDB:
+            if n.r == 1:
+                return self.assertion(A_UNWORDB, next)
             return self.assertion(A_NWORDB, next)
         if op == N_CAP:
             if not self.caps:

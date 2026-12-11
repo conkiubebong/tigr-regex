@@ -6,7 +6,7 @@
 # Not supported (like RE2): back references and look around. They are reported as errors.
 
 from ._cc import hex_digit, cc_normalize, cc_negate, cc_fold, cc_extend, cc_add_range
-from ._cc import unicode_table, unicode_table_known, perl_class, posix_class, posix_class_known, simple_fold, MAX_RUNE
+from ._cc import uperl_class, unicode_table, unicode_table_known, perl_class, posix_class, posix_class_known, simple_fold, MAX_RUNE
 
 N_NOMATCH: int = 0
 N_EMPTY: int = 1
@@ -106,13 +106,15 @@ class Parser:
     multi: bool
     dotall: bool
     ungreedy: bool
+    uni: bool
+    allow_u: bool
     ncap: int
     names: list[str]
     depth: int
     max_depth: int
     extra: list[Node]
 
-    def __init__(self, pattern: str, max_depth: int):
+    def __init__(self, pattern: str, max_depth: int, unicode: bool):
         self.rs = []
         for ch in pattern:
             self.rs.append(ord(ch))
@@ -122,6 +124,8 @@ class Parser:
         self.multi = False
         self.dotall = False
         self.ungreedy = False
+        self.uni = unicode
+        self.allow_u = unicode
         self.ncap = 0
         self.names = [""]
         self.depth = 0
@@ -229,7 +233,7 @@ class Parser:
         repeated: bool = False
         if nd.op < 0:
             c0 = self.peek()
-            if c0 == 42 or c0 == 43 or c0 == 63:
+            if c0 == 42 or c0 == 43 or c0 == 63 or (c0 == 123 and len(self.scan_braces()) > 0):
                 self.fail("missing argument to repetition operator")
             return nd
         while self.pos < self.n:
@@ -319,6 +323,7 @@ class Parser:
         saved_multi = self.multi
         saved_dotall = self.dotall
         saved_ungreedy = self.ungreedy
+        saved_uni = self.uni
         capture: bool = True
         name: str = ""
         if self.peek() == 63:
@@ -356,6 +361,7 @@ class Parser:
                 f_multi = self.multi
                 f_dotall = self.dotall
                 f_ungreedy = self.ungreedy
+                f_uni = self.uni
                 done: bool = False
                 while not done:
                     if self.pos >= self.n:
@@ -374,6 +380,9 @@ class Parser:
                     elif ch == 85:
                         f_ungreedy = not neg
                         any_flag = True
+                    elif ch == 117 and self.allow_u:
+                        f_uni = not neg
+                        any_flag = True
                     elif ch == 45:
                         if neg:
                             self.fail("invalid or unsupported Perl syntax")
@@ -389,11 +398,13 @@ class Parser:
                             self.multi = f_multi
                             self.dotall = f_dotall
                             self.ungreedy = f_ungreedy
-                            return Node(N_EMPTY)
+                            self.uni = f_uni
+                            return Node(N_NOMATCH - 1)
                         self.fold = f_fold
                         self.multi = f_multi
                         self.dotall = f_dotall
                         self.ungreedy = f_ungreedy
+                        self.uni = f_uni
                         capture = False
                         done = True
                     else:
@@ -412,6 +423,7 @@ class Parser:
         self.multi = saved_multi
         self.dotall = saved_dotall
         self.ungreedy = saved_ungreedy
+        self.uni = saved_uni
         if not capture:
             return body
         n = Node(N_CAP)
@@ -433,10 +445,16 @@ class Parser:
             return Node(N_EOT)
         if c1 == 98:
             self.pos += 2
-            return Node(N_WORDB)
+            wn = Node(N_WORDB)
+            if self.uni:
+                wn.r = 1
+            return wn
         if c1 == 66:
             self.pos += 2
-            return Node(N_NWORDB)
+            wn2 = Node(N_NWORDB)
+            if self.uni:
+                wn2.r = 1
+            return wn2
         if c1 == 81:
             # \Q ... \E : literal text; a repetition after it applies to the last character only
             self.pos += 2
@@ -471,6 +489,8 @@ class Parser:
         if c < 97:
             base = c + 32
         s = perl_class(base)
+        if self.uni:
+            s = uperl_class(base)
         if self.fold:
             s = cc_fold(s)
         if c < 97:
@@ -646,8 +666,8 @@ class Parser:
             return self.parse_escape_rune()
         return c
 
-def parse_pattern(pattern: str, max_depth: int) -> ParseResult:
-    p = Parser(pattern, max_depth)
+def parse_pattern(pattern: str, max_depth: int, unicode: bool) -> ParseResult:
+    p = Parser(pattern, max_depth, unicode)
     root = p.parse_alt()
     if p.pos < p.n:
         if p.rs[p.pos] == 41:
