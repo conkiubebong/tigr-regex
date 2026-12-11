@@ -241,12 +241,29 @@ func genIn(r *rand.Rand) string {
 	return sb.String()
 }
 
+func genLong(r *rand.Rand) string {
+	n := 80 + r.Intn(250)
+	var sb strings.Builder
+	for i := 0; i < n; i++ {
+		sb.WriteString(inAlpha[r.Intn(len(inAlpha))])
+	}
+	return sb.String()
+}
+
 func generated() {
 	r := rand.New(rand.NewSource(20261212))
 	for i := 0; i < 12000; i++ {
 		p := genRe(r, 2)
 		for j := 0; j < 4; j++ {
 			emit(p, genIn(r))
+		}
+	}
+	// long subjects: they cross the DFA threshold of the default engine choice
+	r2 := rand.New(rand.NewSource(20261213))
+	for i := 0; i < 5000; i++ {
+		p := genRe(r2, 2)
+		for j := 0; j < 2; j++ {
+			emit(p, genLong(r2))
 		}
 	}
 }
