@@ -1,13 +1,455 @@
-# Lazy DFA (stub, replaced below).
+# Lazy DFA: states are ordered lists of NFA instructions, built on demand and cached.
+#
+# It answers "where does the leftmost-first match end" (forward, unanchored) and "where does
+# it start" (backward from the end, longest). Captures are then filled in by the Pike VM on
+# the span only. Only used for programs whose empty width assertions are \A and \z; programs
+# with ^ $ in multi line mode or \b use the Pike VM (a state would have to remember look
+# behind context).
+#
+# Ordered states give the leftmost-first semantics of Perl and Go: when a thread matches,
+# every thread of lower priority is dropped. The unanchored "restart" thread is a pseudo
+# instruction at the lowest priority of the state, so a match also stops new attempts.
+
 from ._prog import Prog
+from ._prog import I_FAIL, I_ALT, I_CHAR, I_CLASS, I_ANY, I_ANYNL, I_CAP, I_ASSERT, I_NOP, I_MATCH
+from ._prog import A_BOL, A_EOL, A_BOT, A_EOT, A_WORDB, A_NWORDB
+from ._pike import class_match
+from ._util import decode, find_seq
+
+class DfaCore:
+    p: Prog
+    ninst: int
+    restart: int
+    unanch: bool
+    longest: bool
+    limit: int
+    ncls: int
+    bounds: list[int]
+    cid_ascii: list[int]
+    st_pcs: list[list[int]]
+    st_match: list[bool]
+    st_eot: list[int]
+    trans: list[int]
+    keys: dict[str, int]
+    init_ids: list[int]
+    mark: list[int]
+    gen: int
+    stack: list[int]
+    cut: bool
+
+    def __init__(self, p: Prog, unanch: bool, longest: bool, limit: int):
+        self.p = p
+        self.ninst = len(p.op)
+        self.restart = self.ninst
+        self.unanch = unanch
+        self.longest = longest
+        self.limit = limit
+        self.bounds = []
+        self.cid_ascii = []
+        self.st_pcs = []
+        self.st_match = []
+        self.st_eot = []
+        self.trans = []
+        self.keys = {}
+        self.init_ids = [-1, -1]
+        self.mark = [0] * (self.ninst + 2)
+        self.gen = 0
+        self.stack = [0] * (self.ninst + 4)
+        self.cut = False
+        self.ncls = 0
+        self.build_classes()
+        self.reset()
+
+    def build_classes(self):
+        p = self.p
+        pts: list[int] = [0]
+        i: int = 0
+        n = len(p.op)
+        while i < n:
+            o = p.op[i]
+            if o == I_CHAR:
+                pts.append(p.arg[i])
+                pts.append(p.arg[i] + 1)
+            elif o == I_ANYNL:
+                pts.append(10)
+                pts.append(11)
+            elif o == I_CLASS:
+                id = p.arg[i]
+                a = p.cls_off[id]
+                b = p.cls_off[id + 1]
+                k = a
+                while k < b:
+                    pts.append(p.cls_data[k])
+                    pts.append(p.cls_data[k + 1] + 1)
+                    k += 2
+            i += 1
+        pts.sort()
+        bs: list[int] = []
+        last: int = -1
+        for x in pts:
+            if x != last and x <= 1114111:
+                bs.append(x)
+                last = x
+        self.bounds = bs
+        self.ncls = len(bs)
+        self.cid_ascii = []
+        for c in range(128):
+            self.cid_ascii.append(self.class_of(c))
+
+    # Class number of rune c by binary search on the boundaries.
+    def class_of(self, c: int) -> int:
+        lo: int = 0
+        hi: int = len(self.bounds) - 1
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if self.bounds[mid] <= c:
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo
+
+    def reset(self):
+        self.st_pcs = [[]]
+        self.st_match = [False]
+        self.st_eot = [0]
+        self.trans = []
+        for k in range(self.ncls):
+            self.trans.append(0)
+        self.keys = {}
+        self.keys[""] = 0
+        self.init_ids = [-1, -1]
+
+    # Follow empty transitions from pc0 in priority order and append the resulting
+    # consuming instructions, pending \z assertions and MATCH to out.
+    def closure(self, pc0: int, bot: bool, out: list[int]):
+        p = self.p
+        op = p.op
+        nx = p.out
+        arg = p.arg
+        mark = self.mark
+        g = self.gen
+        stk = self.stack
+        stk[0] = pc0
+        sp: int = 1
+        while sp > 0:
+            sp -= 1
+            pc = stk[sp]
+            while pc != 0:
+                if mark[pc] == g:
+                    break
+                mark[pc] = g
+                o = op[pc]
+                if o == I_ALT:
+                    stk[sp] = arg[pc]
+                    sp += 1
+                    pc = nx[pc]
+                elif o == I_NOP or o == I_CAP:
+                    pc = nx[pc]
+                elif o == I_ASSERT:
+                    if arg[pc] == A_BOT:
+                        if bot:
+                            pc = nx[pc]
+                        else:
+                            break
+                    else:
+                        out.append(pc)
+                        break
+                elif o == I_MATCH:
+                    out.append(pc)
+                    if not self.longest:
+                        self.cut = True
+                        return
+                    break
+                elif o == I_FAIL:
+                    break
+                else:
+                    out.append(pc)
+                    break
+
+    # Is a MATCH reachable from pc0 when the end of the text is reached?
+    def reach_match(self, pc0: int, bot: bool) -> bool:
+        p = self.p
+        self.gen += 1
+        g = self.gen
+        stk = self.stack
+        stk[0] = pc0
+        sp: int = 1
+        while sp > 0:
+            sp -= 1
+            pc = stk[sp]
+            while pc != 0:
+                if self.mark[pc] == g:
+                    break
+                self.mark[pc] = g
+                o = p.op[pc]
+                if o == I_ALT:
+                    stk[sp] = p.arg[pc]
+                    sp += 1
+                    pc = p.out[pc]
+                elif o == I_NOP or o == I_CAP:
+                    pc = p.out[pc]
+                elif o == I_ASSERT:
+                    if p.arg[pc] == A_EOT or (bot and p.arg[pc] == A_BOT):
+                        pc = p.out[pc]
+                    else:
+                        break
+                elif o == I_MATCH:
+                    return True
+                else:
+                    break
+        return False
+
+    # State id for an ordered list of instructions (-3: too many states).
+    def make_state(self, lst: list[int]) -> int:
+        if len(lst) == 0:
+            return 0
+        parts: list[str] = []
+        for x in lst:
+            parts.append(str(x))
+        key = ",".join(parts)
+        if key in self.keys:
+            return self.keys[key]
+        if len(self.st_pcs) >= self.limit or len(self.trans) > 8000000:
+            return -3
+        id = len(self.st_pcs)
+        self.st_pcs.append(lst)
+        m = False
+        for x in lst:
+            if x != self.restart and self.p.op[x] == I_MATCH:
+                m = True
+        self.st_match.append(m)
+        self.st_eot.append(-1)
+        for k in range(self.ncls):
+            self.trans.append(-1)
+        self.keys[key] = id
+        return id
+
+    # Initial state; bot tells whether the position is the start of the (reversed) text.
+    def init_state(self, bot: bool) -> int:
+        idx: int = 0
+        if bot:
+            idx = 1
+        if self.init_ids[idx] >= 0:
+            return self.init_ids[idx]
+        self.gen += 1
+        self.cut = False
+        lst: list[int] = []
+        self.closure(self.p.start, bot, lst)
+        if self.unanch and not self.cut:
+            lst.append(self.restart)
+        id = self.make_state(lst)
+        if id >= 0:
+            self.init_ids[idx] = id
+        return id
+
+    def compute(self, sid: int, cid: int) -> int:
+        p = self.p
+        rep = self.bounds[cid]
+        lst = self.st_pcs[sid]
+        self.gen += 1
+        self.cut = False
+        nxt: list[int] = []
+        for pc in lst:
+            if pc == self.restart:
+                self.closure(p.start, False, nxt)
+                if not self.cut:
+                    nxt.append(self.restart)
+                continue
+            o = p.op[pc]
+            if o == I_MATCH or o == I_ASSERT:
+                continue
+            ok: bool = False
+            if o == I_CHAR:
+                ok = p.arg[pc] == rep
+            elif o == I_CLASS:
+                ok = class_match(p, p.arg[pc], rep)
+            elif o == I_ANY:
+                ok = True
+            else:
+                ok = rep != 10
+            if ok:
+                self.closure(p.out[pc], False, nxt)
+                if self.cut:
+                    break
+        t = self.make_state(nxt)
+        if t != -3:
+            self.trans[sid * self.ncls + cid] = t
+        return t
+
+    # Does the state match at the end of the text (pending \z assertions satisfied)?
+    def eot_match(self, sid: int, bot: bool) -> bool:
+        v = self.st_eot[sid]
+        if v >= 0 and not bot:
+            return v == 1
+        r: bool = False
+        for pc in self.st_pcs[sid]:
+            if pc == self.restart:
+                continue
+            o = self.p.op[pc]
+            if o == I_MATCH:
+                r = True
+            elif o == I_ASSERT:
+                if self.reach_match(self.p.out[pc], bot):
+                    r = True
+        if bot:
+            return r
+        if r:
+            self.st_eot[sid] = 1
+        else:
+            self.st_eot[sid] = 0
+        return r
+
+    # Forward scan. Returns the end of the match, -1 for none, -3 when the state limit is hit.
+    def scan_forward(self, inp: list[int], n: int, utf8: bool, start: int, pre: list[int]) -> int:
+        sid = self.init_state(start == 0)
+        if sid < 0:
+            return -3
+        smid: int = -1
+        if len(pre) > 0 and self.unanch:
+            smid = self.init_state(False)
+            if smid < 0:
+                return -3
+        last: int = -1
+        pos = start
+        if self.st_match[sid]:
+            last = pos
+        ncls = self.ncls
+        cida = self.cid_ascii
+        dead: bool = False
+        while pos < n:
+            if sid == smid:
+                q = find_seq(inp, n, pre, pos)
+                if q < 0:
+                    return last
+                pos = q
+            b = inp[pos]
+            c = b
+            w = 1
+            if b >= 128 and utf8:
+                v = decode(inp, pos, n, True)
+                c = v & 16777215
+                w = v >> 24
+            cid: int = 0
+            if c < 128:
+                cid = cida[c]
+            else:
+                cid = self.class_of(c)
+            nx = self.trans[sid * ncls + cid]
+            if nx < 0:
+                nx = self.compute(sid, cid)
+                if nx < 0:
+                    return -3
+            sid = nx
+            pos += w
+            if sid == 0:
+                dead = True
+                break
+            if self.st_match[sid]:
+                last = pos
+        if (not dead) and pos == n:
+            if self.eot_match(sid, n == 0):
+                last = n
+        return last
+
+    # Backward scan from e down to lo; returns the smallest position with a match or -1.
+    def scan_backward(self, inp: list[int], n: int, utf8: bool, lo: int, e: int) -> int:
+        sid = self.init_state(e == n)
+        if sid < 0:
+            return -3
+        best: int = -1
+        pos = e
+        if self.st_match[sid]:
+            best = pos
+        ncls = self.ncls
+        cida = self.cid_ascii
+        dead: bool = False
+        while pos > lo:
+            b = inp[pos - 1]
+            c = b
+            w = 1
+            if b >= 128 and utf8:
+                j = pos - 1
+                lim = pos - 4
+                if lim < 0:
+                    lim = 0
+                c = 65533
+                while j >= lim:
+                    if (inp[j] & 192) != 128:
+                        v = decode(inp, j, n, True)
+                        if j + (v >> 24) == pos:
+                            c = v & 16777215
+                            w = v >> 24
+                        break
+                    j -= 1
+            cid: int = 0
+            if c < 128:
+                cid = cida[c]
+            else:
+                cid = self.class_of(c)
+            nx = self.trans[sid * ncls + cid]
+            if nx < 0:
+                nx = self.compute(sid, cid)
+                if nx < 0:
+                    return -3
+            sid = nx
+            pos -= w
+            if sid == 0:
+                dead = True
+                break
+            if self.st_match[sid]:
+                best = pos
+        if (not dead) and pos == 0:
+            if self.eot_match(sid, n == 0):
+                best = 0
+        return best
 
 class Dfa:
     eligible: bool
-    def __init__(self, p: Prog, limit: int):
-        self.eligible = False
-    def set_reverse(self, rev: Prog):
-        pass
+    p: Prog
+    limit: int
+    fwd: DfaCore
+    rev: DfaCore
+    have_rev: bool
+    anchored_start: bool
+
+    def __init__(self, p: Prog, limit: int, build: bool):
+        self.p = p
+        self.limit = limit
+        self.have_rev = False
+        bad = A_BOL | A_EOL | A_WORDB | A_NWORDB
+        self.eligible = (p.assert_mask & bad) == 0
+        self.anchored_start = p.anchored_start
+        if build:
+            self.fwd = DfaCore(p, not p.anchored_start, False, limit)
+        else:
+            self.fwd = DfaCore(Prog(), False, False, 1)
+        self.rev = self.fwd
+
+    def set_reverse(self, rp: Prog):
+        self.rev = DfaCore(rp, False, True, self.limit)
+        self.have_rev = True
+
+    # End of the leftmost-first match starting at or after start; -1 none; -2 gave up.
     def forward(self, inp: list[int], n: int, utf8: bool, start: int) -> int:
-        return -1
+        if self.anchored_start and start > 0:
+            return -1
+        pre = self.p.prefix
+        if utf8:
+            pre = self.p.prefix_u8
+        r = self.fwd.scan_forward(inp, n, utf8, start, pre)
+        if r == -3:
+            self.fwd.reset()
+            r = self.fwd.scan_forward(inp, n, utf8, start, pre)
+            if r == -3:
+                return -2
+        return r
+
+    # Start of the match that ends at e (leftmost), searching down to lo; -1 if not found.
     def backward(self, inp: list[int], n: int, utf8: bool, lo: int, e: int) -> int:
-        return -1
+        r = self.rev.scan_backward(inp, n, utf8, lo, e)
+        if r == -3:
+            self.rev.reset()
+            r = self.rev.scan_backward(inp, n, utf8, lo, e)
+            if r == -3:
+                return -1
+        return r

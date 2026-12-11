@@ -3,7 +3,7 @@
 # Text mode works on str: offsets count code points. Bytes mode works on list[int]
 # holding UTF-8: offsets count bytes (the same offsets as Go regexp and Rust regex::bytes).
 
-from ._parse import RegexError, parse_pattern
+from ._parse import RegexError, ParseResult, parse_pattern
 from ._prog import Prog, compile_tree
 from ._pike import Pike
 from ._dfa import Dfa
@@ -15,6 +15,7 @@ class Options:
     max_pattern_len: int
     dfa_state_limit: int
     use_dfa: bool
+    dfa_min_len: int
     longest: bool
 
     def __init__(self):
@@ -23,6 +24,7 @@ class Options:
         self.max_pattern_len = 100000
         self.dfa_state_limit = 2000
         self.use_dfa = True
+        self.dfa_min_len = 64
         self.longest = False
 
 def to_runes(s: str) -> list[int]:
@@ -148,6 +150,8 @@ class Regex:
     names: list[str]
     ngroups: int
     use_dfa: bool
+    res: ParseResult
+    dfa_built: bool
 
     def __init__(self, pattern: str, opts: Options):
         if len(pattern) > opts.max_pattern_len:
@@ -159,11 +163,10 @@ class Regex:
         self.names = res.names
         self.ngroups = res.ncap
         self.pike = Pike(self.prog)
-        self.dfa = Dfa(self.prog, opts.dfa_state_limit)
-        self.use_dfa = opts.use_dfa and not opts.longest and self.dfa.eligible
-        if self.use_dfa:
-            rev = compile_tree(res, opts.size_limit, True, False)
-            self.dfa.set_reverse(rev)
+        self.res = res
+        self.dfa = Dfa(self.prog, opts.dfa_state_limit, False)
+        self.dfa_built = False
+        self.use_dfa = opts.use_dfa and not opts.longest and (self.prog.assert_mask & 51) == 0
 
     def num_groups(self) -> int:
         return self.ngroups
@@ -182,7 +185,7 @@ class Regex:
     # Core: search inp[0:n] from start. Returns the capture slots (nc of them) or [].
     def exec(self, inp: list[int], n: int, utf8: bool, start: int, nc: int) -> list[int]:
         p = self.prog
-        if p.prefix_complete and nc <= 2 and self.ngroups >= 0 and p.assert_mask == 0:
+        if p.prefix_complete and nc <= 2 and p.assert_mask == 0:
             pre = p.prefix
             if utf8:
                 pre = p.prefix_u8
@@ -191,18 +194,23 @@ class Regex:
                 return []
             res: list[int] = [i, i + len(pre)]
             return res
-        if self.use_dfa:
+        if self.use_dfa and n - start >= self.opts.dfa_min_len:
+            if not self.dfa_built:
+                self.dfa = Dfa(self.prog, self.opts.dfa_state_limit, True)
+                self.dfa.set_reverse(compile_tree(self.res, self.opts.size_limit, True, False))
+                self.dfa_built = True
             e = self.dfa.forward(inp, n, utf8, start)
-            if e < 0:
+            if e == -1:
                 return []
-            if nc == 0:
-                return [start, e]
-            s = self.dfa.backward(inp, n, utf8, start, e)
-            if nc <= 2:
-                return [s, e]
-            if self.pike.search(inp, n, utf8, s, e, nc, False, True):
-                return self.pike.matchcap[0:nc]
-            return []
+            if e >= 0:
+                if nc == 0:
+                    return [start, e]
+                s = self.dfa.backward(inp, n, utf8, start, e)
+                if s >= 0:
+                    if nc <= 2:
+                        return [s, e]
+                    if self.pike.search(inp, n, utf8, s, e, nc, False, True):
+                        return self.pike.matchcap[0:nc]
         if self.pike.search(inp, n, utf8, start, n, nc, self.opts.longest, False):
             return self.pike.matchcap[0:nc]
         return []

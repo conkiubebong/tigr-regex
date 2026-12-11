@@ -72,7 +72,7 @@ def fmt_matches(flat: list[int], nc: int) -> str:
         i += nc
     return ";".join(parts)
 
-def run_file(cases_path: str, golden_path: str, st: Stats, max_show: int):
+def run_file(cases_path: str, golden_path: str, st: Stats, max_show: int, opts: regex.Options):
     cases = fs.read_text(cases_path).replace("\r", "").split("\n")
     golden = fs.read_text(golden_path).replace("\r", "").split("\n")
     cur_pat: str = ""
@@ -97,7 +97,7 @@ def run_file(cases_path: str, golden_path: str, st: Stats, max_show: int):
             cur_ok = False
             if valid_utf8(pb):
                 try:
-                    cur_re = regex.compile(regex.utf8_to_str(pb, 0, len(pb)))
+                    cur_re = regex.compile_with(regex.utf8_to_str(pb, 0, len(pb)), opts)
                     cur_ok = True
                 except RegexError as e:
                     cur_ok = False
@@ -161,10 +161,23 @@ def run_file(cases_path: str, golden_path: str, st: Stats, max_show: int):
                     print("   got  " + got_text)
                     print("   want " + want_text)
 
+def report(name: str, st: Stats):
+    print(name + ": bytes mode passed " + str(st.passed) + " failed " + str(st.failed) + "; text mode passed " + str(st.text_passed) + " failed " + str(st.text_failed))
+
 def main():
-    st = Stats()
-    run_file("tests/corpus/go_cases.txt", "tests/golden/go_results.txt", st, 40)
-    print("bytes mode: passed " + str(st.passed) + " failed " + str(st.failed))
-    print("text mode:  passed " + str(st.text_passed) + " failed " + str(st.text_failed))
+    o1 = regex.Options()
+    st1 = Stats()
+    run_file("tests/corpus/go_cases.txt", "tests/golden/go_results.txt", st1, 40, o1)
+    report("default engines", st1)
+    o2 = regex.Options()
+    o2.dfa_min_len = 0
+    st2 = Stats()
+    run_file("tests/corpus/go_cases.txt", "tests/golden/go_results.txt", st2, 40, o2)
+    report("DFA forced   ", st2)
+    o3 = regex.Options()
+    o3.use_dfa = False
+    st3 = Stats()
+    run_file("tests/corpus/go_cases.txt", "tests/golden/go_results.txt", st3, 40, o3)
+    report("Pike VM only ", st3)
 
 main()

@@ -292,11 +292,18 @@ def skip_nops(p: Prog, pc: int) -> int:
         x = p.out[x]
     return x
 
+def skip_for_prefix(p: Prog, pc: int) -> int:
+    x = pc
+    while p.op[x] == I_NOP or p.op[x] == I_CAP or p.op[x] == I_ASSERT:
+        x = p.out[x]
+    return x
+
 def analyze(p: Prog):
     pc = skip_nops(p, p.start)
     if p.op[pc] == I_ASSERT and (p.arg[pc] & A_BOT) != 0:
         p.anchored_start = True
     pre: list[int] = []
+    pc = skip_for_prefix(p, p.start)
     while p.op[pc] == I_CHAR and p.arg[pc] != 65533:
         pre.append(p.arg[pc])
         pc = skip_nops(p, p.out[pc])
