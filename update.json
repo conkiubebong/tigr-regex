@@ -1,0 +1,10 @@
+{
+  "name": "tigr-regex",
+  "description": "RE2-style linear-time regular expressions for Tigr",
+  "latest": "",
+  "versions": {},
+  "imports": [
+    "regex"
+  ],
+  "verified_targets": []
+}
