@@ -1,4 +1,4 @@
-# Throughput benchmark of tigr-regex, timed inside the program (Windows x64).
+# Throughput benchmark of tigr_regex, timed inside the program (Windows x64).
 #   daomai build tests/bench.tg --path . --path tests --path tests/clock_win --release -o bench.exe
 # Prints MB/s over 2 MB of text (patterns and text are the same in tests/tools/bench_go and tests/tools/golden_rust).
 import regex

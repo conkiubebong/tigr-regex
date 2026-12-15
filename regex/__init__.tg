@@ -1,3 +1,3 @@
-# tigr-regex: regular expressions with RE2 syntax and linear time matching.
+# tigr_regex: regular expressions with RE2 syntax and linear time matching.
 from ._parse import RegexError
 from ._regex import Regex, Match, Options, compile, compile_with, match_string, quote_meta, expand_template, decode_rune, utf8_valid, utf8_to_str, str_to_utf8
