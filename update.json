@@ -1,5 +1,5 @@
 {
-  "name": "tigr-regex",
+  "name": "tigr_regex",
   "description": "Regular expressions with RE2 syntax and linear time matching: parser, Pike VM, lazy DFA, captures, find all, replace, split, text and bytes mode, Unicode classes.",
   "latest": "",
   "versions": {},

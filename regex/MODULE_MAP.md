@@ -1,4 +1,4 @@
-# tigr-regex module map
+# tigr_regex module map
 
 Import name: `regex`. Dependencies: none. Targets: windows-x64 and linux-x64 (all tests run natively on both).
 

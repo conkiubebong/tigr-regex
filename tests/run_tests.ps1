@@ -1,4 +1,4 @@
-# Builds and runs the tigr-regex tests from a clean checkout.
+# Builds and runs the tigr_regex tests from a clean checkout.
 #   powershell -NoProfile -File tests/run_tests.ps1                 (Windows x64 native)
 #   powershell -NoProfile -File tests/run_tests.ps1 -Target linux-x64   (cross build, runs in WSL)
 # Set DAOMAI to the compiler path when daomai is not on PATH.

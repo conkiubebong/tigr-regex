@@ -3,7 +3,7 @@
 Install the module:
 
 ```sh
-daomai install tigr-regex
+daomai install tigr_regex
 ```
 
 Compile a pattern once and use the `Regex` for every search:

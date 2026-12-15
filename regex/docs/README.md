@@ -1,6 +1,6 @@
 # regex documentation
 
-Regular expressions for Tigr with RE2 syntax and linear time matching. Install with `daomai install tigr-regex` and `import regex`. The module has no dependencies.
+Regular expressions for Tigr with RE2 syntax and linear time matching. Install with `daomai install tigr_regex` and `import regex`. The module has no dependencies.
 
 | Page | Read it to |
 |---|---|

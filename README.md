@@ -1,11 +1,11 @@
-# tigr-regex
+# tigr_regex
 
 Regular expressions for Tigr with the syntax and the semantics of Go `regexp` (RE2). Matching takes time linear in the input: there is no backtracking and no catastrophic pattern. It has numbered and named captures, find all, replace with `$1` / `${name}` expansion, split, a text mode (`str`) and a bytes mode (UTF-8 in `list[int]`), Unicode classes and case folding, and limits on patterns. Tested on Windows x64 and Linux x64.
 
 ## Install
 
 ```sh
-daomai install tigr-regex
+daomai install tigr_regex
 ```
 
 ## Quick start
