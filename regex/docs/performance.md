@@ -2,7 +2,7 @@
 
 The figures below were recorded for release 0.1.0. They depend on the machine and the compiler version; measure your own case.
 
-2 MB of generated English text, patterns searched with find all or `is_match` (`tests/bench.tg`; same text and patterns in `tools/bench_go` and `tools/golden_rust bench`). Native release builds, one thread, one machine (Windows 10, x64). MB/s, higher is better. The Linux numbers are DaoMai 0.2.4 cross builds timed from outside in WSL2 (`tests/bench_linux.sh`).
+2 MB of generated English text, patterns searched with find all or `is_match` (`tests/bench.tg`; same text and patterns in `tests/tools/bench_go` and `tests/tools/golden_rust bench`). Native release builds, one thread, one machine (Windows 10, x64). MB/s, higher is better. The Linux numbers are DaoMai 0.2.4 cross builds timed from outside in WSL2 (`tests/bench_linux.sh`).
 
 | Workload | Tigr Windows | Tigr Linux (WSL2) | Go 1.27 regexp | Rust regex 1.13 |
 | --- | --- | --- | --- | --- |

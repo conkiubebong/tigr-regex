@@ -1,7 +1,7 @@
 // Builds tests/corpus/go_cases.txt: pattern/input pairs taken from the Go regexp test data
 // (BSD-3-Clause, The Go Authors) plus generated random patterns. One case per line:
 // hex(pattern) TAB hex(input). Run from the repository root:
-//   go run tools/mkcorpus/main.go > tests/corpus/go_cases.txt
+//   go run tests/tools/mkcorpus/main.go > tests/corpus/go_cases.txt
 package main
 
 import (

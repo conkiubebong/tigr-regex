@@ -4,4 +4,4 @@ __tgcache__/
 *.exe
 *.zip
 tests/_bin/
-tools/golden_rust/target/
+tests/tests/tools/golden_rust/target/

@@ -19,13 +19,13 @@ All pass on Windows x64 and on Linux x64, and Tigr equals Go on every case.
 
 ## Corpus
 
-The corpus is the Go regexp test data (`re2-search.txt`, `basic.dat`, `nullsubexpr.dat`, `repetition.dat`, patterns from the Go test files), crossed with sample subjects, the default-option cases of the Rust regex suite (`testdata/*.toml`, 528 cases), 12 000 generated random patterns with 4 short subjects each, and 5 000 with 2 long subjects (80 to 330 pieces; they reach the DFA in the default configuration). The seeds are in `tools/mkcorpus`.
+The corpus is the Go regexp test data (`re2-search.txt`, `basic.dat`, `nullsubexpr.dat`, `repetition.dat`, patterns from the Go test files), crossed with sample subjects, the default-option cases of the Rust regex suite (`testdata/*.toml`, 528 cases), 12 000 generated random patterns with 4 short subjects each, and 5 000 with 2 long subjects (80 to 330 pieces; they reach the DFA in the default configuration). The seeds are in `tests/tools/mkcorpus`.
 
 Go and Rust agree on 68 973 of the 75 811 cases; the rest are the documented [syntax differences](../syntax.md#differences-from-rust-regex). Tigr equals Rust on the same 68 973, and with `Options.unicode = True` on 72 814 cases. A one-off run with other seeds (151 598 fresh generated cases, not committed) also equalled Go in all three engine configurations.
 
 ## Golden files
 
-Regenerate them with `tools/golden_go`, `tools/golden_go_replace` and `tools/golden_rust` (`cargo run --release -- run tests/corpus/go_cases.txt`; it needs the `regex` 1.13.2 crate).
+Regenerate them with `tests/tools/golden_go`, `tests/tools/golden_go_replace` and `tests/tools/golden_rust` (`cargo run --release -- run tests/corpus/go_cases.txt`; it needs the `regex` 1.13.2 crate).
 
 ## Benchmarks
 

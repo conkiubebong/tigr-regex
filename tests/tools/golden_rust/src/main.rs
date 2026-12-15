@@ -1,6 +1,6 @@
 // Differential tooling against the Rust regex crate (MIT OR Apache-2.0).
 //   golden_rust mkcorpus <regex-repo>/testdata   writes hex(pattern) TAB hex(input) lines
-//   golden_rust run <cases-file>                  writes the matches of regex::bytes, same format as tools/golden_go
+//   golden_rust run <cases-file>                  writes the matches of regex::bytes, same format as tests/tools/golden_go
 use regex::bytes::Regex as BRegex;
 use regex::Regex as SRegex;
 use std::collections::HashMap;

@@ -1,7 +1,7 @@
 // Reads tests/corpus/*.txt (hex(pattern) TAB hex(input)) and writes, for each case, the
 // result of Go regexp.FindAllSubmatchIndex: "E" (does not compile) or the matches as
 // "s,e,s,e;s,e,..." (empty line: no match). Run from the repository root:
-//   go run tools/golden_go/main.go tests/corpus/go_cases.txt > tests/golden/go_go_cases.txt
+//   go run tests/tools/golden_go/main.go tests/corpus/go_cases.txt > tests/golden/go_go_cases.txt
 package main
 
 import (

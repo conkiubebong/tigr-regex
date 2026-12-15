@@ -1,5 +1,5 @@
 // Throughput of Go regexp on the same text and patterns as tests/bench.tg.
-// Run: go run tools/bench_go/main.go
+// Run: go run tests/tools/bench_go/main.go
 package main
 
 import (

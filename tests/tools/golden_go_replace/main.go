@@ -2,7 +2,7 @@
 // ReplaceAllString, ReplaceAllLiteralString, Split(s, -1), Split(s, 2) and the
 // SubexpNames. Fields (tab separated, hex): pattern, input, template, replace,
 // replace_literal, split_all (pieces joined by 0x01, preceded by "n:" count), split_2, names.
-// Run: go run tools/golden_go_replace/main.go tests/corpus/go_cases.txt > tests/golden/go_replace.txt
+// Run: go run tests/tools/golden_go_replace/main.go tests/corpus/go_cases.txt > tests/golden/go_replace.txt
 package main
 
 import (

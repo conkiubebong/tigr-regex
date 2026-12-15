@@ -2,7 +2,7 @@
 # (timed from outside, Linux: the Linux native back end cannot call the clock yet).
 import regex
 
-# Pseudo English text of about n bytes, deterministic (same generator in tools/bench_go and tools/golden_rust).
+# Pseudo English text of about n bytes, deterministic (same generator in tests/tools/bench_go and tests/tools/golden_rust).
 def make_text(n: int) -> list[int]:
     words = ["the", "quick", "brown", "fox", "jumps", "over", "lazy", "dog", "Sherlock", "Holmes", "walking", "talking", "regular", "expression", "engine", "Watson", "street", "London", "noise", "of", "and", "in", "a"]
     out: list[int] = []
