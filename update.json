@@ -1,6 +1,10 @@
 {
   "name": "tigr_regex",
   "description": "Regular expressions with RE2 syntax and linear time matching: parser, Pike VM, lazy DFA, captures, find all, replace, split, text and bytes mode, Unicode classes.",
+  "summary": "RE2-syntax regular expressions with linear-time matching (Pike VM, lazy DFA): captures, find all, replace, split, text and bytes modes, Unicode classes.",
+  "domain": "text",
+  "use_when": "Use it for safe regex matching on untrusted input; no backreferences or lookaround are supported.",
+  "keywords": ["regex", "regexp", "re2", "pattern", "match", "replace", "split", "captures", "unicode"],
   "latest": "v0.2.1",
   "versions": {
     "v0.2.0": {
