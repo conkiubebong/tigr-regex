@@ -1,11 +1,17 @@
 {
   "name": "tigr_regex",
   "description": "Regular expressions with RE2 syntax and linear time matching: parser, Pike VM, lazy DFA, captures, find all, replace, split, text and bytes mode, Unicode classes.",
-  "latest": "v0.2.0",
+  "latest": "v0.2.1",
   "versions": {
     "v0.2.0": {
       "url": "https://github.com/conkiubebong/tigr_regex/releases/download/v0.2.0/tigr_regex-v0.2.0.zip",
       "sha256": "81168632fd18c9ca610d418439d5dc0123fc8ace92a61cf20330943213ce73f1",
+      "date": "2026-12-15",
+      "dependencies": {}
+    },
+    "v0.2.1": {
+      "url": "https://github.com/conkiubebong/tigr_regex/releases/download/v0.2.1/tigr_regex-v0.2.1.zip",
+      "sha256": "9a45bc3649f6162f90d40590a19b104b99c0d6d5d32c6e9ca11bd5feefc0f3de",
       "date": "2026-12-15",
       "dependencies": {}
     }
